@@ -32,6 +32,27 @@ BASE_SLOTS = {"user": "wiki/me/", "now": "hot.md", "decisions": "wiki/decisions/
               "map": "wiki/index.md", "sources": "raw/"}
 
 
+def force_rmtree(path):
+    """Remove a test's temp tree even when it holds mode-0 guard dirs (~/.claude.json, ~/.codex guards): plain
+    shutil.rmtree(path, True) failed silently on them and left skb-test-* dirs in the /tmp tmpfs (2026-11-19)."""
+    path = str(path)
+    if not os.path.lexists(path):
+        return
+    if not os.path.islink(path):
+        os.chmod(path, 0o700)
+        for root, dirs, _ in os.walk(path):   # top-down: each dir is opened before the walk goes into it
+            for d in dirs:
+                full = os.path.join(root, d)
+                if not os.path.islink(full):
+                    try:
+                        os.chmod(full, 0o700)
+                    except OSError:
+                        pass
+    shutil.rmtree(path, ignore_errors=True)
+    if os.path.lexists(path):
+        print(f"force_rmtree: could not remove {path}", file=sys.stderr)
+
+
 _ISOLATED_HOME = tempfile.TemporaryDirectory(prefix="skb-home-")    # a test never sees the real home
 _FAKE_BIN = tempfile.TemporaryDirectory(prefix="skb-bin-")          # programs on PATH: only the ones a test makes
 
@@ -89,10 +110,22 @@ def all_hashes(d):
     return {h for h in tree(d, skip=()).values() if h != "dir"}
 
 
+class ForceRmtree(unittest.TestCase):
+    def test_removes_a_tree_with_mode_0_dirs(self):
+        t = pathlib.Path(tempfile.mkdtemp(prefix="skb-rm-"))
+        g = t / "home" / ".claude.json"
+        (g / "inner").mkdir(parents=True)
+        (g / "inner" / "f").write_text("x")
+        g.chmod(0)
+        (t / "home").chmod(0o500)
+        force_rmtree(t)
+        self.assertFalse(os.path.lexists(t))
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="skb-test-"))
-        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.addCleanup(force_rmtree, self.tmp)
 
     def init(self, d, *extra):
         r = run(BRAIN, "init", d, "--frugal=no", *extra)
@@ -3446,7 +3479,7 @@ class LabRoutingTests(unittest.TestCase):
 
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="skb-route-"))
-        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.addCleanup(force_rmtree, self.tmp)
         pages = {"projects/frugal-tool.md": ("Frugal Tool", ""), "projects/install-guide.md":
                  ("Install guide", "install order, setup"), "me/owner.md": ("Owner", "chkoun ana, t7ayed, mol dar"),
                  "concepts/memory-design.md": ("Memory design", "hindsight, dakira"),
@@ -5418,7 +5451,7 @@ class AdoptByLinkTests(ToolHome):
         if not shm.is_dir() or os.stat(shm).st_dev == os.stat(self.base).st_dev:
             self.skipTest("no second filesystem")
         h = pathlib.Path(tempfile.mkdtemp(prefix="skb-xfs-", dir=shm))
-        self.addCleanup(shutil.rmtree, h, True)
+        self.addCleanup(force_rmtree, h)
         a = self.app(home=h)
         before = ltree(a)
         r = self.hb("engine", "adopt", "claude-desktop", "--base", str(self.base), env={"HOME": str(h)})
@@ -5538,7 +5571,7 @@ class SkillsLinkTests(ToolHome):
         if not shm.is_dir() or os.stat(shm).st_dev == os.stat(self.base).st_dev:
             self.skipTest("no second filesystem")
         h = pathlib.Path(tempfile.mkdtemp(prefix="skb-xfs-", dir=shm))
-        self.addCleanup(shutil.rmtree, h, True)
+        self.addCleanup(force_rmtree, h)
         self.write(h, ".gemini/settings.json", "{}\n")
         self.write(h, ".agents/skills/mine/SKILL.md", "mine\n")
         r = self.hb("connect", env={"HOME": str(h)})
