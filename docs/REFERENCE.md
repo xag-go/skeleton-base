@@ -112,6 +112,7 @@ python3 tools/brain.py collect         # copy new items from your tools' own mem
 python3 tools/brain.py file --dry-run  # where each new collected item would go, and why
 python3 tools/brain.py tidy --check    # is a tidy due? (free: never calls a model)
 python3 tools/brain.py sessions        # wiki/sessions.md: one line per agent session (Claude Code, Codex, Hermes)
+python3 tools/brain.py plans           # wiki/plans.md: open plans; plans --close PATH; plan-gate = Claude Code hook
 python3 tools/brain.py products        # wiki/products.md: each product, installed release, source commit, where it lives
 python3 tools/brain.py server          # wiki/server.md: what runs here (user services and timers, ports, tmux)
 python3 tools/brain.py dashboard       # wiki/dashboard.md: goals, waiting on the owner, projects by status
