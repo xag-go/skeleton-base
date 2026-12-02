@@ -3126,7 +3126,7 @@ class McpTests(Base):
         s.send({"jsonrpc": "2.0", "method": "notifications/initialized"})          # no reply to a notification
         self.assertEqual(s.call("ping")["result"], {})
         tools = {t["name"]: t for t in s.call("tools/list")["result"]["tools"]}
-        self.assertEqual(sorted(tools), ["list_pages", "read_page", "recent", "save_note", "search"])
+        self.assertEqual(sorted(tools), ["list_pages", "me", "now", "plans", "read_page", "recent", "save_note", "search"])
         for t in tools.values():
             self.assertEqual(t["inputSchema"]["type"], "object")
         text, err = s.tool("search", query="zebra-project")
@@ -6990,8 +6990,8 @@ class Release177Tests(unittest.TestCase):
 
     # -- release
     def test_release_number_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.7.9")
-        self.assertIn("## v1.7.9", (REPO / "CHANGELOG.md").read_text())
+        self.assertEqual(B.RELEASE, "1.8.0")
+        self.assertIn("## v1.8.0", (REPO / "CHANGELOG.md").read_text())
 
     # -- action 3
     def test_lint_and_doctor_flag_a_root_page_that_shadows_a_wiki_page(self):
@@ -7714,3 +7714,155 @@ class SearchReadOnlyTests(unittest.TestCase):
         self.assertIn("wiki/projects/project-a.md", r.stdout)
         self.assertTrue((d / ".brain/search.db").is_file())
         self.assertEqual(self.search(d, "zzzunfindable").returncode, 1)
+
+
+def plan_text(status="doing", left="", needs="", updated="2026-11-11", project="demo", front=True):
+    fm = (f"---\ntitle: P\nstatus: {status}\nowner: me\nproject: {project}\nstarted: 2026-11-01\n"
+          f"updated: {updated}\ndone_when: x\n---\n\n") if front else ""
+    return (fm + "# P\n\n## NOW\n- Done: a\n- In progress: b\n- Next: c\n"
+            f"- Left: {left}\n- Needs the owner: {needs}\n\n## Steps\n- [ ] one\n\n## Log\n- x\n")
+
+
+class PlanSystemTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.d = self.fresh()
+
+    def test_template_has_the_now_block(self):
+        t = (REPO / "templates/plan.md").read_text()
+        for k in ("status:", "owner:", "project:", "started:", "updated:", "done_when:", "## NOW", "- Done:",
+                  "- In progress:", "- Next:", "- Left:", "- Needs the owner:", "## Steps", "## Log"):
+            self.assertIn(k, t)
+        self.assertTrue((self.d / "templates/plan.md").is_file())
+
+    def test_register_content(self):
+        self.write(self.d, "plans/alpha.md", plan_text("doing", left="x; y", needs="a key"))
+        self.write(self.d, "plans/README.md", "# not a plan\n")
+        self.write(self.d, "plans/done/old.md", plan_text("done"))
+        self.write(self.d, "projects/app/PLAN.md", plan_text("waiting", project="app"))
+        self.write(self.d, "projects/web/PROGRESS.md", plan_text(front=False))
+        self.write(self.d, "projects/.worktrees/app/br/PLAN.md", plan_text("doing"))
+        r = self.brain(self.d, "plans", "--print")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        o = r.stdout
+        self.assertIn("never edit by hand", o)
+        self.assertIn("- plans/alpha.md | doing | owner: me | project: demo | updated: 2026-11-11 | left: 2 | "
+                      "needs: a key", o)
+        self.assertIn("projects/app/PLAN.md | waiting", o)
+        self.assertIn("projects/web/PROGRESS.md | unknown", o)
+        self.assertNotIn("README", o)
+        self.assertNotIn(".worktrees", o)
+        self.assertNotIn("plans/done/old.md", o)
+        self.assertIn("- done: 1", o)
+        self.assertLess(o.index("alpha.md"), o.index("projects/app/PLAN.md"))   # doing before waiting
+        self.assertFalse((self.d / "wiki/plans.md").exists())
+        r = self.brain(self.d, "plans")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        page = (self.d / "wiki/plans.md").read_text()
+        self.assertTrue(page.startswith("---\ntitle: Plans\n"))
+        for k in ("sources:", "updated:", "scope:"):
+            self.assertIn(k, page)
+
+    def test_close_refuses_then_moves(self):
+        f = self.write(self.d, "plans/alpha.md", plan_text("doing", left="one thing"))
+        r = self.brain(self.d, "plans", "--close", "plans/alpha.md")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("Left", r.stdout)
+        self.assertTrue(f.is_file())
+        self.assertIn("status: doing", f.read_text())
+        f.write_text(plan_text("doing", left="none"))
+        r = self.brain(self.d, "plans", "--close", "plans/alpha.md")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(f.exists())
+        moved = (self.d / "plans/done/alpha.md").read_text()
+        self.assertIn("status: done", moved)
+        self.assertIn("updated: 2026-11-11", moved)     # BRAIN_TODAY of the test env
+        self.assertIn("- done: 1", (self.d / "wiki/plans.md").read_text())
+
+    def test_close_project_plan_stays(self):
+        f = self.write(self.d, "projects/app/PLAN.md", plan_text("doing", left="-"))
+        r = self.brain(self.d, "plans", "--close", str(f))
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("status: done", f.read_text())
+        r = self.brain(self.d, "plans", "--close", "plans/missing.md")
+        self.assertEqual(r.returncode, 1)
+
+    def doctor(self):
+        return self.brain(self.d, "doctor").stdout
+
+    def test_doctor_rows(self):
+        self.write(self.d, "plans/nostatus.md", plan_text(front=False))
+        self.write(self.d, "plans/stale.md", plan_text("doing", updated="2026-10-01"))
+        self.write(self.d, "plans/fresh.md", plan_text("doing", updated="2026-11-10"))
+        self.write(self.d, "plans/lying.md", plan_text("done", left="still open"))
+        self.write(self.d, "plans/finished.md", plan_text("done"))
+        self.write(self.d, "hot.md", "".join(f"- line {i}\n" for i in range(16)))
+        self.write(self.d, "oddfolder/x.md", "x\n")
+        self.write(self.d, ".hidden/x.md", "x\n")
+        o = self.doctor()
+        self.assertRegex(o, r"WARN.*plans/nostatus\.md has no status")
+        self.assertRegex(o, r"WARN.*plans/stale\.md is `doing`.*days ago")
+        self.assertNotIn("plans/fresh.md is", o)
+        self.assertRegex(o, r"WARN.*plans/lying\.md is `done`.*Left")
+        self.assertRegex(o, r"INFO.*plans/finished\.md.*brain\.py plans --close plans/finished\.md")
+        self.assertRegex(o, r"WARN.*hot\.md has 16 non-empty lines")
+        self.assertIn("unknown top folder oddfolder: move it into the layout (see wiki/how-this-base-works.md)", o)
+        self.assertNotIn("unknown top folder .hidden", o)
+        self.assertNotIn("unknown top folder wiki", o)
+
+    def test_doctor_active_repo_without_plan(self):
+        app = self.d / "projects/app"
+        _git_repo(app)
+        o = self.doctor()
+        self.assertRegex(o, r"WARN.*projects/app has commits in the last 14 days but no plan")
+        self.write(self.d, "projects/app/PLAN.md", plan_text("doing", updated="2026-11-11"))
+        self.assertNotIn("projects/app has commits", self.doctor())
+
+    def gate(self, obj, raw=None):
+        r = run(self.d / "tools/brain.py", "plan-gate", "--base", self.d,
+                inp=raw if raw is not None else json.dumps(obj))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_plan_gate(self):
+        d = str(self.d)
+        w = lambda p, tool="Write", cwd=d: {"tool_name": tool, "tool_input": {"file_path": p}, "cwd": cwd}
+        out = self.gate(w(d + "/projects/app/src/a.py"))
+        j = json.loads(out)["hookSpecificOutput"]
+        self.assertEqual((j["hookEventName"], j["permissionDecision"]), ("PreToolUse", "deny"))
+        self.assertIn("No plan for project app: create projects/app/PLAN.md from templates/plan.md first", j["permissionDecisionReason"])
+        self.assertIn("deny", self.gate(w("projects/app/a.py")))                   # relative to cwd = base
+        self.assertIn("deny", self.gate(w(d + "/projects/app/a.py", "Edit")))
+        self.assertIn("project app", self.gate(w(d + "/projects/.worktrees/app/br/a.py")))
+        self.assertEqual(self.gate(w(d + "/projects/app/PLAN.md")), "")           # the plan itself
+        self.assertEqual(self.gate(w(d + "/projects/app/PROGRESS.md")), "")
+        self.assertEqual(self.gate(w(d + "/wiki/x.md")), "")                      # outside projects
+        self.assertEqual(self.gate(w("/etc/hosts")), "")
+        self.assertEqual(self.gate(w(d + "/projects/app/a.py", "Bash")), "")      # not a file tool
+        self.assertEqual(self.gate("{not json", raw="{not json"), "")
+        self.assertEqual(self.gate(None, raw=""), "")
+        self.assertEqual(self.gate({"tool_name": "Write", "tool_input": {}}), "")
+        self.write(self.d, "projects/app/PLAN.md", plan_text())
+        self.assertEqual(self.gate(w(d + "/projects/app/src/a.py")), "")          # plan exists: allowed
+        self.assertEqual(self.gate(w(d + "/projects/.worktrees/app/br/a.py")), "")
+
+    def test_mcp_now_me_plans(self):
+        self.write(self.d, "hot.md", "# Now\n- token-hot-42\n")
+        self.write(self.d, "plans/alpha.md", plan_text("doing"))
+        s = McpSession(self.d)
+        self.addCleanup(lambda: s.p.poll() is None and s.p.kill())
+        s.call("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                              "clientInfo": {"name": "t", "version": "1"}})
+        names = {t["name"] for t in s.call("tools/list")["result"]["tools"]}
+        self.assertTrue({"recent", "search", "list_pages", "read_page", "save_note", "now", "me", "plans"} <= names)
+        t, err = s.tool("now")
+        self.assertFalse(err); self.assertIn("token-hot-42", t); self.assertNotIn("log.md", t)
+        t, err = s.tool("me")
+        self.assertFalse(err); self.assertIn("who-i-am", t)
+        t, err = s.tool("me", page="who-i-am")
+        self.assertFalse(err); self.assertTrue(t.strip())
+        t, err = s.tool("me", page="../hot")
+        self.assertTrue(err)
+        t, err = s.tool("plans")
+        self.assertFalse(err); self.assertIn("plans/alpha.md | doing", t)
+        s.close()
