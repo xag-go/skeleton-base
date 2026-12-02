@@ -7754,6 +7754,7 @@ class PlanSystemTests(Base):
         self.assertNotIn(".worktrees", o)
         self.assertNotIn("plans/done/old.md", o)
         self.assertIn("- done: 1", o)
+
         self.assertLess(o.index("alpha.md"), o.index("projects/app/PLAN.md"))   # doing before waiting
         self.assertFalse((self.d / "wiki/plans.md").exists())
         r = self.brain(self.d, "plans")
@@ -7762,6 +7763,15 @@ class PlanSystemTests(Base):
         self.assertTrue(page.startswith("---\ntitle: Plans\n"))
         for k in ("sources:", "updated:", "scope:"):
             self.assertIn(k, page)
+
+
+    def test_plan_without_updated_uses_file_date(self):
+        f = self.write(self.d, "plans/beta.md", "# beta\n\n## NOW\n- Left: x\n")
+        f = self.d / "plans/beta.md"
+        os.utime(f, (1764000000, 1764000000))
+        o = self.brain(self.d, "plans", "--print").stdout
+        day = time.strftime("%Y-%m-%d", time.localtime(1764000000))
+        self.assertIn(f"- plans/beta.md | unknown | owner: - | project: - | updated: {day} |", o)
 
     def test_close_refuses_then_moves(self):
         f = self.write(self.d, "plans/alpha.md", plan_text("doing", left="one thing"))

@@ -13006,6 +13006,14 @@ def plan_now(text):
     return {"left": left, "needs": needs}
 
 
+def plan_mtime(path):
+    """A plan with no `updated:` line: its file's change date (YYYY-MM-DD), so stale checks still work."""
+    try:
+        return time.strftime("%Y-%m-%d", time.localtime(os.path.getmtime(path)))
+    except OSError:
+        return "-"
+
+
 def plan_info(base, path, kind):
     base, path = pathlib.Path(base), pathlib.Path(path)
     t = read(path) or ""
@@ -13014,7 +13022,7 @@ def plan_info(base, path, kind):
     st = fm.get("status", "").strip().lower()
     proj = fm.get("project", "") or (path.parent.name if kind == "project" else "")
     return {"path": rel(path, base), "kind": kind, "status": st or "unknown", "owner": fm.get("owner", "") or "-",
-            "project": proj or "-", "updated": fm.get("updated", "") or "-", "left": now["left"],
+            "project": proj or "-", "updated": fm.get("updated", "") or plan_mtime(path), "left": now["left"],
             "needs": now["needs"]}
 
 
