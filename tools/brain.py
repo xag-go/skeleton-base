@@ -12400,10 +12400,11 @@ BLOCK_PAGES = {"wiki/how-this-base-works.md": (GUIDE_START, GUIDE_END), "hot.md"
 GUIDE_PAGES = (("dashboard", "goals, projects by status, decisions and what waits on you"),
                ("products", "which release of each product is installed here"),
                ("server", "what runs on this computer: services, timers, ports"),
+               ("plans", "every open plan, of the base and of each project, and what it still needs"),
                ("sessions", "one line per AI session"), ("memories", "what each AI tool remembers"),
                ("glossary", "the words used here"), ("secrets", "where each secret file is (never its contents)"),
                ("unsorted", "memories that no page fitted yet"))
-GUIDE_FOLDERS = (("plans", "plans and reviews"), ("research", "studies and collected material"),
+GUIDE_FOLDERS = (("plans", "plans for work on the base itself (finished ones in plans/done/)"), ("research", "studies and collected material"),
                  ("sources", "raw material saved for later"),
                  ("data", "heavy data: stays on this computer"), ("apps", "toolchains and programs"),
                  ("ops", "server scripts and service units"), ("runs", "output of runs"),

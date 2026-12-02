@@ -20,10 +20,9 @@ Read this first. It is short on purpose.
 - **agents/**, **templates/**, **maps/**, **progress/**, **skills/**: the roles of the AI helpers, page templates,
   the pictures of the base, the activity log, and skills any AI tool can load.
 - **projects/**: one folder per project, code or not (an app, a shop, a course): `projects/<name>/` holds its
-  `AGENTS.md` (the project's rules for any AI tool), its `PLAN.md` (from `templates/plan.md`) and its files. Research
-  for a project goes in `projects/<name>/research/`. They stay on this computer unless you turn on sync all.
-- **plans/**: plans for work on the base itself; finished ones move to `plans/done/`. `wiki/plans.md` lists every
-  plan (base and projects) with its state: run `python3 tools/brain.py plans`.
+  `AGENTS.md` (the project's rules for any AI tool), its `PLAN.md` (from `templates/plan.md`) and its files, its
+  research included. They stay on this computer unless you turn on sync all. `python3 tools/brain.py plans` lists
+  every plan (of the base and of each project) with its state.
 - **engines/**: the settings folders of your AI tools. Secrets are never kept here.
 - **tools/**: the `brain.py` program. You do not need to open it.
 
@@ -46,7 +45,7 @@ this base has.
 | facts to look up (glossary, lists) | `wiki/reference/` |
 | a document as you received it | `raw/inbox/` |
 | a task for you | the board (or your task app) |
-| work by an AI tool that takes more than one answer | the project's `PLAN.md`, or a plan in `plans/` |
+| work by an AI tool that takes more than one answer | the project's `PLAN.md`, or a plan for the base (plans folder) |
 | a secret | your vault, never the base |
 
 Every plan starts with a `## NOW` block (Done, In progress, Next, Left, Needs the owner) rewritten after each step.
@@ -56,8 +55,7 @@ In Claude Code, `brain.py plan-gate` (a PreToolUse hook) stops file edits in a p
 
 1. `hot.md`
 2. `wiki/index.md`, then only the pages you need.
-3. `wiki/plans.md`: every open plan and what it still needs.
-4. The dashboard, once the daily watch has made it: goals, projects by status, what waits on you.
+3. The dashboard, once the daily watch has made it: goals, projects by status, what waits on you.
 
 ## What syncs to other computers
 
