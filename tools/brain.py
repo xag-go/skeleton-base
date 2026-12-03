@@ -35,6 +35,9 @@ Daily use (run inside a base, or pass --root DIR)
                                maps/brain.html (any browser, offline); init runs it once
   brief [--short]              print one paste-able bundle for chat apps (default: full)
   search QUERY                 full-text search (SQLite FTS5 index in .brain/)
+  search --transcripts QUERY [--days N]
+                               the AI tools' own transcripts (Claude Code, Codex): read-only, nothing copied or
+                               indexed; --days N: only files changed in the last N days; secrets redacted
   check                        AGENTS.md size, pointer files, settings, registry
   check-public --words FILE [DIR]
                                before a public push: fail on secrets, emails, phone numbers and any
@@ -198,7 +201,7 @@ import time
 import urllib.parse
 
 VERSION = "1"
-RELEASE = "1.8.3"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
+RELEASE = "1.8.4"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
 SRC = pathlib.Path(__file__).resolve().parent.parent          # the skeleton this script came with
 START = f"<!-- base-folder:start v{VERSION} -->"
 END = "<!-- base-folder:end -->"
@@ -231,6 +234,7 @@ FILES = ["README.md", "SECURITY.md", "hot.md", "wiki/index.md", "wiki/log.md", "
          "maps/README.md", "maps/start-here.canvas",
          "templates/person.md", "templates/client.md", "templates/project.md", "templates/decision.md",
          "templates/daily.md", "templates/source.md", "templates/card.md", "templates/plan.md",
+         "templates/memory-note.md",
          "skills/base-ingest/SKILL.md", "skills/base-lint/SKILL.md", "tools/brain.py", ".stignore",
          "engines/README.md", "projects/README.md"]
 
@@ -3982,6 +3986,7 @@ def pointer_body(base):
   that form) and add one line to `{b}/progress/agents.log` with your file tools.
 - "Remember ..." from the user is durable knowledge: write it in the base first, then a short copy in your own
   memory; both should have it. Never only in your own memory.
+- A fact or rule you save says how you checked it: `(checked: <how>, <date>)`, or `(not confirmed)`; note format in `templates/memory-note.md`.
 
 ## New projects and files
 - Any new project, code, app or document goes in `{b}/projects/<short-name>/` (its own folder; `git init` there
@@ -7417,6 +7422,107 @@ def sessions_index(base, home=None):
         out.append("- no transcripts found")
     write(base / SESSIONS_PAGE, "\n".join(out) + "\n")
     return len(found)
+
+
+def transcript_line_text(o):
+    """(role, text, timestamp) of one transcript line when it is a user or assistant message with text, else None.
+    Tool calls and tool results carry no text of the user or the agent, so they give None (1.8.4)."""
+    if not isinstance(o, dict):
+        return None
+    ts = o.get("timestamp") if isinstance(o.get("timestamp"), str) else ""
+    pl = o.get("payload") if isinstance(o.get("payload"), dict) else None
+    if pl is not None:                                        # Codex rollout lines
+        if pl.get("type") == "user_message" and isinstance(pl.get("message"), str):
+            return "user", pl["message"], ts
+        if pl.get("type") == "message" and pl.get("role") in ("user", "assistant"):
+            parts = pl.get("content") if isinstance(pl.get("content"), list) else []
+            txt = "\n".join(c["text"] for c in parts if isinstance(c, dict)
+                            and c.get("type") in ("input_text", "output_text") and isinstance(c.get("text"), str))
+            return (pl["role"], txt, ts) if txt.strip() else None
+        return None
+    if o.get("type") in ("user", "assistant") and isinstance(o.get("message"), dict):   # Claude Code lines
+        m = o["message"]
+        c = m.get("content")
+        if isinstance(c, str):
+            txt = c
+        elif isinstance(c, list):
+            txt = "\n".join(p["text"] for p in c if isinstance(p, dict) and p.get("type") == "text"
+                            and isinstance(p.get("text"), str))
+        else:
+            txt = ""
+        role = m.get("role") or o["type"]
+        return (role, txt, ts) if txt.strip() and role in ("user", "assistant") else None
+    return None
+
+
+def transcript_snippet(text, query, width=160):
+    """About `width` characters of one line of text around the first query word (1.8.4)."""
+    low = text.lower()
+    pos = [low.find(w) for w in query.lower().split()]
+    pos = [p for p in pos if p >= 0]
+    start = max(0, min(pos) - width // 4) if pos else 0
+    return "..." + " ".join(text[start:start + width].split()) if start else " ".join(text[:width].split())
+
+
+def transcript_hits(home, query, days=None, limit=20, roles=("user", "assistant"), width=160):
+    """Lines of the AI tools' transcripts (Claude Code, Codex) that hold every word of the query. Read-only: each file
+    is streamed line by line and nothing is copied or indexed (1.8.4). Newest files first; stops at `limit` hits.
+    Each hit: {tool, file, ts (ISO string or ""), role, snippet}; secrets are redacted before matching."""
+    words = fnorm(query).split()
+    if not words:
+        return []
+    cutoff = time.time() - days * 86400 if days is not None else None
+    files = []
+    for tool, pat in SESSION_GLOBS:
+        for f in tool_glob(home, pat):
+            try:
+                st = f.stat()
+            except OSError:
+                continue
+            if cutoff is None or st.st_mtime >= cutoff:
+                files.append((st.st_mtime, tool, f))
+    files.sort(key=lambda x: x[0], reverse=True)
+    hits = []
+    for _, tool, f in files:
+        try:
+            fh = open(f, encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        with fh:
+            for line in fh:
+                try:
+                    o = json.loads(line)
+                except ValueError:
+                    continue                                  # a garbage line: skipped
+                got = transcript_line_text(o)
+                if not got or got[0] not in roles or SESSION_NOISE.match(got[1]):
+                    continue
+                role, text, ts = got
+                text = redact(text)
+                if not all(w in fnorm(text) for w in words):
+                    continue
+                hits.append({"tool": tool, "file": str(f), "ts": ts, "role": role,
+                             "snippet": transcript_snippet(text, query, width)})
+                if len(hits) >= limit:
+                    return hits
+    return hits
+
+
+def search_transcripts(home, query, days=None):
+    """`search --transcripts QUERY [--days N]`: printed hits, read-only (1.8.4). Exit 0 with hits, 1 without."""
+    if not query.strip():
+        print("usage: search --transcripts QUERY [--days N]"); return 1
+    hits = transcript_hits(home, query, days=days, limit=20)
+    for h in hits:
+        try:
+            when = dt.datetime.fromisoformat(h["ts"].replace("Z", "+00:00")).astimezone()
+        except ValueError:
+            when = dt.datetime.fromtimestamp(os.path.getmtime(h["file"]))
+        print(f"{when.strftime('%Y-%m-%d %H:%M')} | {h['tool']} | {h['role']} | {home_rel(h['file'], home)} | "
+              f"{h['snippet']}")
+    n = len({h["file"] for h in hits})
+    print(f"search: {len(hits)} hit(s) in {n} transcript(s)", file=sys.stderr)
+    return 0 if hits else 1
 
 
 def prune_preview_row(base, home=None):
@@ -13572,7 +13678,21 @@ def main(argv):
     if cmd == "brief":
         return brief(root, full="--short" not in args)
     if cmd == "search":
-        return search(root, " ".join(args))
+        words = [a for a in args if a != "--transcripts"]
+        if "--days" in words:                                   # 1.8.4: only with --transcripts
+            i = words.index("--days")
+            try:
+                days = int(words[i + 1]); del words[i:i + 2]
+            except (IndexError, ValueError):
+                print("usage: search [--transcripts [--days N]] QUERY"); return 1
+            if days < 1 or "--transcripts" not in args:
+                print("usage: search --transcripts QUERY [--days N] (N is a whole number of days, at least 1)")
+                return 1
+        else:
+            days = None
+        if "--transcripts" in args:
+            return search_transcripts(home_dir(), " ".join(words), days)
+        return search(root, " ".join(words))
     if cmd == "check":
         return check(root)
     print(__doc__)
