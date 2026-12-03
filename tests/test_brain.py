@@ -7953,7 +7953,7 @@ class SearchTranscriptTests(unittest.TestCase):
         (self.home / ".claude/projects/-x").mkdir(parents=True)
         (self.home / ".codex/sessions/2026/12/02").mkdir(parents=True)
         claude = [
-            {"type": "user", "message": {"role": "user", "content": "Project Alpha pricing is 30 dollars, key sk-abcdefghijklmnopqrstuvwxyz123"}, "timestamp": "2026-12-02T10:00:00Z"},
+            {"type": "user", "message": {"role": "user", "content": "Project Alpha pricing is 30 dollars, key " + "sk-" + "abcdefghijklmnopqrstuvwxyz123"}, "timestamp": "2026-12-02T10:00:00Z"},
             {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Alpha pricing noted"}]}, "timestamp": "2026-12-02T10:01:00Z"},
             {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "content": "Project Alpha pricing"}]}, "timestamp": "2026-12-02T10:02:00Z"},
             {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "name": "Bash", "input": {"command": "alpha pricing"}}]}},
@@ -7977,7 +7977,7 @@ class SearchTranscriptTests(unittest.TestCase):
                          ["user", "user"])
         self.assertEqual(B.transcript_hits(self.home, "alpha zebra"), [], "every word must match")
         out = " ".join(h["snippet"] for h in hits)
-        self.assertNotIn("sk-abcdefghijklmnop", out)
+        self.assertNotIn("sk-" + "abcdefghijklmnop", out)
         self.assertIn("[secret removed]", out)
         self.assertEqual(len(B.transcript_hits(self.home, "alpha pricing", limit=1)), 1)
 

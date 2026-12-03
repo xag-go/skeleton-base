@@ -3927,7 +3927,6 @@ REVIEW_UNIT = "skeleton-base-review"
 REVIEW_DAYS, REVIEW_MAX, REVIEW_EXCERPTS, REVIEW_TIMEOUT = 7, 3, 30, 900
 REVIEW_TIER = "mid"
 REVIEW_FOLDERS = ("me", "projects")                    # the pages a review may touch (wiki/me, wiki/projects)
-REVIEW_BACKUP_SKIP = (".git", ".brain", "maps", "projects", "engines")   # top-level folders not kept as bytes
 
 
 def review_state(base):
@@ -3967,13 +3966,17 @@ def review_pages(base, days, now_day=None, done=None):
 
 
 def review_words(rel_page, text):
-    """Words that name the page: its title and its file name (4+ letters, not stop words)."""
+    """The queries that name the page, each with ALL its words required (one word alone, e.g. "tools", finds
+    unrelated talk): the file name words (3+ letters), then the title words (4+ letters), not stop words."""
     fm = frontmatter(text) or {}
-    words = []
-    for w in fnorm(fm.get("title", "")).split() + fnorm(pathlib.Path(rel_page).stem.replace("-", " ")).split():
-        if len(w) >= 4 and w not in WORD_STOP and w not in words:
-            words.append(w)
-    return words
+    stem = [w for w in fnorm(pathlib.Path(rel_page).stem.replace("-", " ")).split()
+            if len(w) >= 3 and w not in WORD_STOP]
+    title = [w for w in fnorm(fm.get("title", "")).split() if len(w) >= 4 and w not in WORD_STOP]
+    out = []
+    for q in (" ".join(stem), " ".join(title)):
+        if q and q not in out:
+            out.append(q)
+    return out
 
 
 def review_evidence(home, words, days):
@@ -4006,19 +4009,21 @@ def review_prompt(p, excerpts, day):
 
 
 def review_backup(base):
-    """Bytes of the base's files (2 MB or less, top-level BASE_SKIP folders left out) before one review call: what a
-    put-back restores (1.8.4)."""
+    """Bytes of wiki/ and of the files at the top of the base (2 MB or less each) before one review call: what a
+    put-back restores. Only these: reading raw/ or research/ into memory would cost hundreds of MB (1.8.4). A change
+    anywhere else is still found by the snapshot and reported as a problem."""
     out = {}
-    for dp, dns, fns in os.walk(base):
-        dns[:] = [d for d in dns if d not in (".git", ".brain") and not (dp == str(base) and d in REVIEW_BACKUP_SKIP)]
-        for f in fns:
-            p = pathlib.Path(dp) / f
-            try:
-                if p.is_symlink() or p.stat().st_size > 2 * 1024 * 1024:
-                    continue
-                out[rel(p, base)] = p.read_bytes()
-            except OSError:
+    tops = [p for p in base.iterdir() if p.is_file()] if base.is_dir() else []
+    walked = []
+    for dp, dns, fns in os.walk(base / "wiki"):
+        walked += [pathlib.Path(dp) / f for f in fns]
+    for p in tops + walked:
+        try:
+            if p.is_symlink() or p.stat().st_size > 2 * 1024 * 1024:
                 continue
+            out[rel(p, base)] = p.read_bytes()
+        except OSError:
+            continue
     return out
 
 
