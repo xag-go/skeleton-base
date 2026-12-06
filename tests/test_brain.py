@@ -8494,8 +8494,12 @@ class Release188Tests(HomeBase):
         self.write(self.base, "skills/base-x/SKILL.md", "---\nname: base-x\ndescription: d\n---\n\nBody\n")
         for i in range(12):
             (self.base / f"skills/base-x/b{i:02}.bin").write_bytes(b"\xff\xfe\x00")
-        c = m.Connector(self.base)
-        c.install_skills({}, [".agents/skills"])
+        home = self.base / "_fresh_home"          # own HOME: the suite's shared fake HOME may hold links here
+        home.mkdir()
+        from unittest import mock
+        with mock.patch.dict(os.environ, {"HOME": str(home)}):
+            c = m.Connector(self.base)
+            c.install_skills({}, [".agents/skills"])
         line = [l for l in c.log if "not copied" in l][0]
         self.assertIn("12 file(s) not copied", line)
         self.assertIn("skills/base-x/b09.bin", line)
