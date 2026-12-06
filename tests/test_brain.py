@@ -513,6 +513,13 @@ class LintTests(Base):
         self.assertEqual(self.lint(d).returncode, 0, "a card from before the date is fine")
         self.write(d, "board/2026-11-21-new.md", self.card(updated="2026-11-21", status="done"))
         self.assertEqual(self.lint(d).returncode, 0, "a done card is fine")
+        self.write(d, "board/2026-11-20-sameday.md", self.card(updated="2026-11-20", status="todo"))
+        r = self.lint(d)
+        self.assertNotEqual(r.returncode, 0, "the since day counts")
+        self.write(d, "board/2026-11-20-sameday.md", self.card(updated="2026-11-20", status="todo") + "\nMoved to the task tool.\n"
+                   .replace("\nMoved", "\nMoved"))
+        self.assertEqual(self.lint(d).returncode, 0, r.stderr)
+        (d / "board/2026-11-20-sameday.md").unlink()
         self.write(d, "board/2026-11-22-new2.md", self.card(updated="2026-11-22", status="waiting"))
         r = self.lint(d)
         self.assertNotEqual(r.returncode, 0, r.stderr)
@@ -7027,7 +7034,7 @@ class Release177Tests(unittest.TestCase):
 
     # -- release
     def test_release_number_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.7")
+        self.assertEqual(B.RELEASE, "1.8.8")
         self.assertIn("## v1.8.4 - 2026-12-03", (REPO / "CHANGELOG.md").read_text())
         self.assertIn("## v1.8.0", (REPO / "CHANGELOG.md").read_text())
 
@@ -8172,7 +8179,7 @@ class NoDupTests(HomeBase):
         return mod
 
     def test_release_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.7")
+        self.assertEqual(B.RELEASE, "1.8.8")
         self.assertIn("## v1.8.5 - 2026-12-06", (REPO / "CHANGELOG.md").read_text())
 
     def test_agents_block_has_one_home_rule_and_one_change_log(self):
@@ -8334,7 +8341,7 @@ class NoDupTests(HomeBase):
         (self.base / "skills/base-x/blob.bin").write_bytes(b"\xff\xfe\x00\x01")
         c = m.Connector(self.base)
         c.install_skills({}, [".agents/skills"])
-        self.assertEqual(sum("1 file(s) not copied (binary or over 2 MB)" in l for l in c.log), 1, c.log)
+        self.assertEqual(sum("1 file(s) not copied (binary or over 2 MB): skills/base-x/blob.bin" in l for l in c.log), 1, c.log)
 
     def test_connect_copies_whole_skill_folder_without_git_or_big_files(self):
         m = self.brain_module()
@@ -8359,7 +8366,7 @@ class Release187Tests(HomeBase):
         return [(l, t) for l, t in self.rows(d)]
 
     def test_release_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.7")
+        self.assertEqual(B.RELEASE, "1.8.8")
         self.assertIn("## v1.8.7 - 2026-12-06", (REPO / "CHANGELOG.md").read_text())
 
     def test_connect_rules_say_one_fact_one_page_and_facts_first(self):
@@ -8406,8 +8413,7 @@ class Release187Tests(HomeBase):
         self.assertFalse([t for _, t in rows if "plans/real.md" in t or "README" in t])
         self.write(self.base, ".brain/layout.json", json.dumps({"plans_keep": ["runbook.md"]}))
         self.assertFalse([t for _, t in self.rows() if "runbook" in t])
-        self.assertFalse([t for _, t in B.doctor_plans(self.base) if "runbook" in t])
-        self.assertNotIn("runbook", self.brain(self.base, "plans", "--print").stdout)
+        self.assertIn("runbook", self.brain(self.base, "plans", "--print").stdout)   # 1.8.8: still in the plan index
         lint = self.brain(self.base, "lint")
         self.assertNotIn("runbook", lint.stdout + lint.stderr)
 
@@ -8445,3 +8451,53 @@ class Release187Tests(HomeBase):
         self.assertTrue(any(l == "WARN" and "base-guide" in t for l, t in rows), rows)
         r = self.brain(self.base, "lint")
         self.assertIn("base-guide", r.stdout + r.stderr)
+
+
+class Release188Tests(HomeBase):
+    brain_module = NoDupTests.brain_module
+
+    def test_changelog(self):
+        self.assertIn("## v1.8.8 - 2026-12-06", (REPO / "CHANGELOG.md").read_text())
+
+    def test_odd_plan_status_warns(self):
+        self.write(self.base, "plans/a.md", "---\nstatus: active\n---\n\n# A\n\n## NOW\n- Left: none\n")
+        self.write(self.base, "plans/b.md", "---\nstatus: todo\n---\n\n# B\n\n## NOW\n- Left: none\n")
+        t = [t for _, t in B.doctor_plans(self.base)]
+        self.assertTrue(any("plans/a.md has status `active`" in x for x in t), t)
+        self.assertFalse(any("plans/b.md has status" in x for x in t), t)
+
+    def test_non_markdown_file_in_plans_is_info(self):
+        for n in ("notes.txt", "README", "kept.sh", "data.csv"):
+            self.write(self.base, f"plans/{n}", "x")
+        self.write(self.base, ".brain/layout.json", json.dumps({"plans_keep": ["kept.sh"]}))
+        rows = B.structure_rows(self.base)
+        txt = "\n".join(f"{l} {t}" for l, t in rows)
+        self.assertIn("INFO plans/notes.txt is not a Markdown plan", txt)
+        self.assertIn("INFO plans/data.csv is not", txt)
+        self.assertNotIn("README", txt)
+        self.assertNotIn("kept.sh", txt)
+
+    def test_wiki_folder_must_be_listed_not_just_mentioned(self):
+        for n in ("recipes", "tools2", "listed1", "listed2"):
+            self.write(self.base, f"wiki/{n}/a.md", PAGE.format(t=n, s="x", b="b"))
+        self.write(self.base, "wiki/how-this-base-works.md",
+                   "# map\n\nI like recipes and tools2 a lot.\n\n- listed1/: x\n| `wiki/listed2/` | y |\n"
+                   "<!-- base-guide:start -->\n<!-- base-guide:end -->\n")
+        txt = "\n".join(t for _, t in B.structure_rows(self.base))
+        self.assertIn("wiki/recipes/ is not named", txt)
+        self.assertIn("wiki/tools2/ is not named", txt)
+        self.assertNotIn("listed1", txt)
+        self.assertNotIn("listed2", txt)
+
+    def test_connect_lists_skipped_paths_max_ten(self):
+        m = self.brain_module()
+        self.write(self.base, "skills/base-x/SKILL.md", "---\nname: base-x\ndescription: d\n---\n\nBody\n")
+        for i in range(12):
+            (self.base / f"skills/base-x/b{i:02}.bin").write_bytes(b"\xff\xfe\x00")
+        c = m.Connector(self.base)
+        c.install_skills({}, [".agents/skills"])
+        line = [l for l in c.log if "not copied" in l][0]
+        self.assertIn("12 file(s) not copied", line)
+        self.assertIn("skills/base-x/b09.bin", line)
+        self.assertNotIn("b10.bin", line)
+        self.assertIn("and 2 more", line)

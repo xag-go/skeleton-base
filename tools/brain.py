@@ -206,7 +206,7 @@ import time
 import urllib.parse
 
 VERSION = "3"
-RELEASE = "1.8.7"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
+RELEASE = "1.8.8"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
 SRC = pathlib.Path(__file__).resolve().parent.parent          # the skeleton this script came with
 START = f"<!-- base-folder:start v{VERSION} -->"
 END = "<!-- base-folder:end -->"
@@ -1635,9 +1635,11 @@ def lint(root):
         if not re.match(r"^\d{4}-\d{2}-\d{2}-[a-z0-9][a-z0-9\-]*$", c.stem):
             errs.append(f"{rel(c, root)}: card name must be YYYY-MM-DD-slug.md")
         if tasks_external and fm.get("status") in ("todo", "doing", "waiting") and DATE.match(fm.get("updated") or "") \
-                and DATE.match(since) and fm["updated"] > since:
+                and DATE.match(since) and fm["updated"] >= since \
+                and not re.search(r"^Moved to ", t, re.M):
             errs.append(f"{rel(c, root)}: tasks live outside board/ in this base (.brain/layout.json tasks_home); "
-                        f"a card updated after {since} must not be open there")
+                        f"a card updated on or after {since} must not be open there "
+                        "(or say `Moved to ...` on a line of its own)")
         if fm.get("status") == "doing" and fm.get("updated") and DATE.match(fm["updated"]):
             age = (dt.date.fromisoformat(today()) - dt.date.fromisoformat(fm["updated"])).days
             if age > 14:
@@ -6466,7 +6468,9 @@ class Connector:
         self.skill_skipped = set()
         texts = {r: t for root in roots for r, t in self.skill_texts(root, base=root not in shared).items()}
         if self.skill_skipped:
-            self.log.append(f"skills: {len(self.skill_skipped)} file(s) not copied (binary or over 2 MB)")
+            sk = sorted(self.skill_skipped)
+            self.log.append(f"skills: {len(sk)} file(s) not copied (binary or over 2 MB): " + ", ".join(sk[:10])
+                            + (f" ... and {len(sk) - 10} more" if len(sk) > 10 else ""))
         if any(root in shared for root in roots):
             self.log.append("Hermes reads the base's skills from its skills.external_dirs: only base-home is "
                             "installed in its skills folder")
@@ -13525,9 +13529,7 @@ def plan_files(base):
     base, out = pathlib.Path(base), []
     pl = base / "plans"
     if pl.is_dir():
-        keep = layout_list(base, "plans_keep")
-        out += [(p, "top") for p in sorted(pl.glob("*.md")) if p.is_file() and p.name.lower() != "readme.md"
-                and p.name not in keep and p.stem not in keep]
+        out += [(p, "top") for p in sorted(pl.glob("*.md")) if p.is_file() and p.name.lower() != "readme.md"]
         if (pl / "done").is_dir():
             out += [(p, "done") for p in sorted((pl / "done").rglob("*.md")) if p.is_file()
                     and p.name.lower() != "readme.md"]
@@ -13680,6 +13682,9 @@ def doctor_plans(base):
         if p["kind"] != "done" and p["status"] == "unknown":
             rows.append(("WARN", f"plan {p['path']} has no status: add `status: todo|doing|waiting|done|dropped` to "
                                  "its frontmatter (template: templates/plan.md)"))
+        if p["kind"] != "done" and p["status"] not in PLAN_STATUSES + ("unknown",):
+            rows.append(("WARN", f"plan {p['path']} has status `{p['status']}`: use todo|doing|waiting|done|dropped "
+                                 "(template: templates/plan.md)"))
         if p["status"] == "doing":
             try:
                 age = (dt.date.fromisoformat(today()) - dt.date.fromisoformat(p["updated"])).days
@@ -13773,6 +13778,10 @@ def structure_rows(base):
                                      "in .brain/layout.json plans_keep"))
             else:
                 slugs.append(plan_slug(p.name))
+        for f in sorted(x for x in pl.iterdir() if x.is_file() and x.suffix.lower() != ".md"
+                        and not x.name.startswith(".") and x.name.lower() not in ("readme", "readme.txt")
+                        and x.name not in keep and x.stem not in keep):
+            rows.append(("INFO", f"plans/{f.name} is not a Markdown plan: move it, or list it in .brain/layout.json plans_keep"))
         for d in sorted(x for x in pl.iterdir() if x.is_dir() and not x.name.startswith(".")):
             s = plan_slug(d.name)
             if d.name == "done" or d.name in keep or any(
@@ -13785,7 +13794,10 @@ def structure_rows(base):
     if wk.is_dir() and guide is not None:
         ok = WIKI_DIRS_DEFAULT | layout_list(base, "wiki_dirs")
         for d in sorted(x for x in wk.iterdir() if x.is_dir() and not x.name.startswith(".")):
-            if d.name not in ok and not re.search(r"(?<![\w-])" + re.escape(d.name) + "/", guide):
+            n = re.escape(d.name)
+            listed = re.search(r"`(?:wiki/)?" + n + r"/`|(?<![\w/-])wiki/" + n + r"/(?![\w-])"
+                               r"|^[ \t]*(?:[-*]|\|)?[ \t]*\**" + n + r"/(?![\w-])", guide, re.M)
+            if d.name not in ok and not listed:
                 rows.append(("INFO", f"wiki/{d.name}/ is not named on wiki/how-this-base-works.md: add it there, or list "
                                      "it in .brain/layout.json wiki_dirs"))
     if guide is not None and (GUIDE_START not in guide or GUIDE_END not in guide):
