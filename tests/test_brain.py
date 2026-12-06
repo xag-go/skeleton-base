@@ -8182,24 +8182,64 @@ class NoDupTests(HomeBase):
         self.write(self.base, "wiki/gen.md", PAGE.format(t="Gen", s="tools/brain.py", b=fact + "\n\n[[aa]]"))
         self.ok("index")
         rc, err = self.lint_text()
-        dups = [l for l in err.splitlines() if "duplicate fact on" in l]
+        dups = [l for l in err.splitlines() if "duplicate facts on" in l]
         self.assertEqual(len(dups), 1, err)
         self.assertIn("wiki/projects/aa.md", dups[0])
         self.assertIn("wiki/projects/bb.md", dups[0])
         self.assertNotIn("cc.md", dups[0], "quote and code lines are skipped")
         self.assertNotIn("gen.md", dups[0])
-        self.assertIn("the owner pays the monthly hosting", dups[0])
+        self.assertIn("1 sentence(s), e.g. \"the owner pays the monthly hosting", dups[0])
         self.assertTrue(dups[0].startswith("warning:"))
 
-    def test_lint_dup_output_is_capped(self):
-        a = [f"- Fact number {i} says that the owner keeps these twelve plain words in two places for testing." for i in range(30)]
-        self.write(self.base, "wiki/projects/aa.md", PAGE.format(t="Aa", s="x", b="\n".join(a) + "\n\n[[bb]]"))
-        self.write(self.base, "wiki/projects/bb.md", PAGE.format(t="Bb", s="x", b="\n".join(a) + "\n\n[[aa]]"))
+    def test_lint_dup_output_is_capped_by_page_pair(self):
+        names = [f"p{i}" for i in range(7)]  # 7 pages = 21 pairs, one shared sentence per pair
+        bodies = {n: [] for n in names}
+        for i in range(7):
+            for j in range(i + 1, 7):
+                s = f"Pair number {i} and {j} shares this plain sentence about the owner and the base folder."
+                bodies[names[i]].append(s)
+                bodies[names[j]].append(s)
+        for n in names:
+            self.write(self.base, f"wiki/projects/{n}.md", PAGE.format(t=n, s="x", b="\n".join(bodies[n]) + "\n\n[[p0]]"))
         self.ok("index")
         _, err = self.lint_text()
-        lines = [l for l in err.splitlines() if "duplicate fact on" in l]
+        lines = [l for l in err.splitlines() if "duplicate facts on" in l]
         self.assertEqual(len(lines), 20)
-        self.assertIn("30 duplicate", err)
+        self.assertIn("... and 1 more page pair(s)", err)
+        self.assertIn("21 duplicate sentence(s) on 21 page pair(s) in all", err)
+
+    def test_pair_grouping_counts_sentences_per_pair(self):
+        m = self.brain_module()
+        s1 = "Shared sentence one says the owner pays the hosting bill every single month on time."
+        s2 = "Shared sentence two says the owner keeps the backup copy in the vault for safety."
+        texts = {
+            self.base / "wiki/projects/aa.md": PAGE.format(t="Aa", s="x", b=f"{s1}\n{s2}"),
+            self.base / "wiki/projects/bb.md": PAGE.format(t="Bb", s="x", b=f"{s1}\n{s2}"),
+            self.base / "wiki/projects/cc.md": PAGE.format(t="Cc", s="x", b=s1),
+        }
+        rows, sentences = m.dup_pairs(self.base, texts)
+        self.assertEqual(sentences, 2)
+        self.assertEqual([(a, b, n) for a, b, n, _ in rows], [
+            ("wiki/projects/aa.md", "wiki/projects/bb.md", 2),
+            ("wiki/projects/aa.md", "wiki/projects/cc.md", 1),
+            ("wiki/projects/bb.md", "wiki/projects/cc.md", 1),
+        ])
+        lines = m.duplicate_facts(self.base, texts)
+        self.assertEqual(lines[0], 'duplicate facts on wiki/projects/aa.md and wiki/projects/bb.md: 2 sentence(s), e.g. "shared sentence one says the owner pays the ..."')
+        self.assertEqual(lines[-1], "2 duplicate sentence(s) on 3 page pair(s) in all")
+
+    def test_html_and_table_lines_are_ignored_but_tags_inside_sentences_count(self):
+        m = self.brain_module()
+        fact = "The owner pays the monthly hosting bill on the first working day of every single month."
+        texts = {
+            self.base / "wiki/projects/aa.md": PAGE.format(t="Aa", s="x", b=f"<div class=\"cap\">{fact}</div>\n| {fact} | x |"),
+            self.base / "wiki/projects/bb.md": PAGE.format(t="Bb", s="x", b=f"<svg viewBox=\"0 0 1 1\">\n<text x=\"1\">{fact}</text>"),
+        }
+        self.assertEqual(m.duplicate_facts(self.base, texts), [])
+        texts[self.base / "wiki/projects/cc.md"] = PAGE.format(t="Cc", s="x", b=f"The owner <b>pays</b> the monthly hosting bill on the first working day of every single month.")
+        texts[self.base / "wiki/projects/aa.md"] = PAGE.format(t="Aa", s="x", b=fact)
+        rows, _ = m.dup_pairs(self.base, texts)
+        self.assertEqual([(a, b, n) for a, b, n, _ in rows], [("wiki/projects/aa.md", "wiki/projects/cc.md", 1)])
 
     def test_review_also_takes_oldest_me_pages_and_rotates(self):
         m = self.brain_module()

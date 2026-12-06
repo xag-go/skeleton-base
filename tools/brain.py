@@ -1469,8 +1469,9 @@ def dup_sentences(text):
         if line.lstrip().startswith(("```", "~~~")):
             fence = not fence
             continue
-        if fence or line.lstrip().startswith(">") or line.lstrip().startswith("#"):
+        if fence or line.lstrip().startswith((">", "#", "<", "|")):  # quotes, headings, HTML/SVG markup, table rows (1.8.6)
             continue
+        line = re.sub(r"<[^>]*>", " ", line)  # tags out, the words of a sentence stay
         line = re.sub(r"\[\[([^\]|#]+)(?:[#|]([^\]]*))?\]\]", lambda m: m.group(2) or m.group(1), line)
         line = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", line)
         for sent in re.split(r"(?<=[.!?;])\s+", line):
@@ -1480,9 +1481,9 @@ def dup_sentences(text):
     return out
 
 
-def duplicate_facts(root, texts):
-    """Warnings for the same sentence (12+ words) on 2+ wiki pages: a fact has ONE page, others link it (1.8.5).
-    Skipped: generated pages (sources name brain.py), wiki/log.md, wiki/sessions.md, wiki/index.md."""
+def dup_pairs(root, texts):
+    """([(page A, page B, sentence count, first 8 words)] most shared first, duplicate sentence count) (1.8.6).
+    One sentence on 3 pages counts once for each of the 3 pairs. Same skips as duplicate_facts."""
     seen = {}
     for p, t in sorted(texts.items(), key=lambda x: str(x[0])):
         r = rel(p, root)
@@ -1490,15 +1491,29 @@ def duplicate_facts(root, texts):
             continue
         for norm, start in dup_sentences(t).items():
             seen.setdefault(norm, (start, []))[1].append(r)
-    hits = [(v[1], v[0]) for v in seen.values() if len(v[1]) > 1]
+    pairs, sentences = {}, 0
+    for start, pages in seen.values():
+        if len(pages) < 2:
+            continue
+        sentences += 1
+        for i, a in enumerate(pages):
+            for b in pages[i + 1:]:
+                pairs.setdefault((a, b), [0, start])[0] += 1
+    rows = sorted(((a, b, n, s) for (a, b), (n, s) in pairs.items()), key=lambda x: (-x[2], x[0], x[1]))
+    return rows, sentences
+
+
+def duplicate_facts(root, texts):
+    """One warning per page pair that shares 12+ word sentences: a fact has ONE page, others link it (1.8.5, grouped 1.8.6).
+    Skipped: generated pages (sources name brain.py), wiki/log.md, wiki/sessions.md, wiki/index.md."""
+    rows, sentences = dup_pairs(root, texts)
     out = []
-    for pages, start in hits[:DUP_MAX_LINES]:
-        more = f" (+{len(pages) - 2} more)" if len(pages) > 2 else ""
-        out.append(f"duplicate fact on {pages[0]} and {pages[1]}{more}: \"{start} ...\" (keep it on one page, link it)")
-    if len(hits) > DUP_MAX_LINES:
-        out.append(f"... and {len(hits) - DUP_MAX_LINES} more duplicate fact(s)")
-    if hits:
-        out.append(f"{len(hits)} duplicate fact(s) in all")
+    for a, b, n, start in rows[:DUP_MAX_LINES]:
+        out.append(f"duplicate facts on {a} and {b}: {n} sentence(s), e.g. \"{start} ...\"")
+    if len(rows) > DUP_MAX_LINES:
+        out.append(f"... and {len(rows) - DUP_MAX_LINES} more page pair(s)")
+    if rows:
+        out.append(f"{sentences} duplicate sentence(s) on {len(rows)} page pair(s) in all")
     return out
 
 
