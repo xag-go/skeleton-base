@@ -566,7 +566,7 @@ class InitTests(Base):
                          {"context": {"fileName": ["AGENTS.md", "GEMINI.md"]}})
         self.assertEqual((d / "AGENTS.md").read_text(), (REPO / "AGENTS.md").read_text())
         k = json.loads((d / ".kits.json").read_text())
-        self.assertEqual(k["kits"]["base-folder"]["version"], "2")
+        self.assertEqual(k["kits"]["base-folder"]["version"], "3")
         self.assertEqual(k["slots"], BASE_SLOTS)
         self.assertEqual(self.brain(d, "check").returncode, 0)
 
@@ -588,7 +588,7 @@ class InitTests(Base):
         self.init(d)
         a = (d / "AGENTS.md").read_text()
         self.assertTrue(a.startswith(user_agents))
-        self.assertEqual(a.count("<!-- base-folder:start v2 -->"), 1)
+        self.assertEqual(a.count("<!-- base-folder:start v3 -->"), 1)
         c = (d / "CLAUDE.md").read_text()
         self.assertTrue(c.startswith(user_claude))
         self.assertIn("\n@AGENTS.md\n", c)
@@ -1047,14 +1047,14 @@ class ConnectTests(HomeBase):
         r = self.ok("connect")
         b = str(self.base)
         cl = (self.home / ".claude/CLAUDE.md").read_text()
-        self.assertTrue(cl.startswith("# my global rules\nUse tabs.\n\n<!-- base-folder:start v2 -->\n"))
+        self.assertTrue(cl.startswith("# my global rules\nUse tabs.\n\n<!-- base-folder:start v3 -->\n"))
         self.assertIn(f"Path: {b}\n", cl)
         self.assertIn("## Saving knowledge", cl)
         self.assertIn(f"`{b}/hot.md` first", cl)
         self.assertIn(f"`python3 {b}/tools/brain.py index`", cl)     # a plain path is never quoted
         cx = (self.home / ".codex/AGENTS.md").read_text()
         self.assertNotIn("start v1", cx)
-        self.assertTrue(cx.startswith("codex rules first\n\n<!-- base-folder:start v2 -->"))
+        self.assertTrue(cx.startswith("codex rules first\n\n<!-- base-folder:start v3 -->"))
         self.assertTrue(cx.endswith("<!-- base-folder:end -->\n\ncodex rules after\n"))
         self.assertFalse((self.home / ".gemini").exists(), "no config dir -> nothing written")
         s = json.loads((self.home / ".claude/settings.json").read_text())
@@ -1101,7 +1101,7 @@ class ConnectTests(HomeBase):
         t2 = p.read_text()
         self.assertIn("\n## New projects and files\n", t2)
         self.assertEqual(t2.count("<!-- base-folder:start"), 1)
-        self.assertTrue(t2.startswith("# my global rules\nUse tabs.\n\n<!-- base-folder:start v2 -->\n"))
+        self.assertTrue(t2.startswith("# my global rules\nUse tabs.\n\n<!-- base-folder:start v3 -->\n"))
 
     def test_pointer_file_of_another_base_is_given_back_on_disconnect(self):
         self.user_files()
@@ -1135,7 +1135,7 @@ class ConnectTests(HomeBase):
         r = self.ok("connect", "--timer")
         for f in (".claude/CLAUDE.md", ".codex/AGENTS.md", ".gemini/GEMINI.md"):
             t = (self.home / f).read_text()
-            self.assertTrue(t.startswith("<!-- base-folder:start v2 -->\n") and t.endswith("<!-- base-folder:end -->\n"))
+            self.assertTrue(t.startswith("<!-- base-folder:start v3 -->\n") and t.endswith("<!-- base-folder:end -->\n"))
         self.assertTrue((self.home / ".claude/settings.json").is_file())
         u = self.home / ".config/systemd/user"
         svc, tmr = (u / "skeleton-base-collect.service").read_text(), (u / "skeleton-base-collect.timer").read_text()
@@ -1468,8 +1468,8 @@ class ZeroTouchTests(WatchBase):
         time.sleep(0.2)
         q = put(".qwen/QWEN.md", "## Qwen Added Memories\n- token-qwen-9 prefers tea\n")
         self.assertLess(self.collected_within("token-qwen-9"), 5)
-        self.wait(lambda: "<!-- base-folder:start v2 -->" in q.read_text(), 5, "qwen pointer")
-        self.assertTrue(q.read_text().startswith(user[".qwen/QWEN.md"] + "\n<!-- base-folder:start v2 -->\n"))
+        self.wait(lambda: "<!-- base-folder:start v3 -->" in q.read_text(), 5, "qwen pointer")
+        self.assertTrue(q.read_text().startswith(user[".qwen/QWEN.md"] + "\n<!-- base-folder:start v3 -->\n"))
         # 2. an unknown tool that looks like an AI tool: rules file + memory dir
         a = self.home / ".acme-ai"
         a.mkdir(); time.sleep(0.2)
@@ -2206,7 +2206,7 @@ class FrugalGlobalTests(Base):
             self.assert_order(f)
             self.assertEqual(self.frugal_user_file(f), "base", f)
         cl = (self.home / ".claude/CLAUDE.md").read_text()
-        self.assertTrue(cl.startswith("# my global rules\nUse tabs.\n\n<!-- base-folder:start v2 -->"))
+        self.assertTrue(cl.startswith("# my global rules\nUse tabs.\n\n<!-- base-folder:start v3 -->"))
         self.assertTrue(self.fg("check", "--global").stdout.startswith("OK"))
         self.assertEqual(self.x(BRAIN, "lint", "--root", self.base).returncode, 0)
         self.assertEqual(self.x(BRAIN, "check", "--root", self.base).returncode, 0)
@@ -2367,7 +2367,7 @@ class FrugalGlobalTests(Base):
         self.assert_order(g)
         t = g.read_text()
         self.assertEqual(t[FRUGAL_BLOCK.search(t).start():], old, "Frugal's bytes untouched, ours in front")
-        self.assertTrue(t.startswith("<!-- base-folder:start v2 -->"))
+        self.assertTrue(t.startswith("<!-- base-folder:start v3 -->"))
         got = self.base / "raw/inbox/collected"
         self.assertFalse(got.is_dir() and [f for f in got.rglob("*.md") if "frugal-bridge" in f.read_text()],
                          "Frugal-Bridge's rules block was collected as a memory")
@@ -2396,7 +2396,7 @@ class FrugalGlobalTests(Base):
         r = self.x(self.base / "tools" / "brain.py", "watch", "--base", self.base, "--once", "--no-commit")
         g = self.home / ".gemini/GEMINI.md"
         self.assert_order(g)
-        self.assertTrue(g.read_text().startswith("<!-- base-folder:start v2 -->"))
+        self.assertTrue(g.read_text().startswith("<!-- base-folder:start v3 -->"))
         self.assertEqual(self.frugal_user_file(g), "base")
         reg = json.loads((self.fh / "global.json").read_text())
         self.assertEqual(sorted(reg["tools"]), ["claude-code", "codex", "gemini"], r.stdout)
@@ -4416,7 +4416,7 @@ class EverythingInBaseTests(ToolHome):
         (d / ".stignore").write_text("// mine\n.git\n")
         self.init(d)
         t = (d / ".stignore").read_text()
-        self.assertTrue(t.startswith("// base-folder:start v2\n"), t[:80])     # first match wins: block on top
+        self.assertTrue(t.startswith("// base-folder:start v3\n"), t[:80])     # first match wins: block on top
         self.assertTrue(t.endswith("// base-folder:end\n// mine\n.git\n"))
         self.assertIn("/engines\n", t)
         self.init(d)
@@ -4429,7 +4429,7 @@ class EverythingInBaseTests(ToolHome):
         gi, st = (REPO / ".gitignore").read_text(), (REPO / ".stignore").read_text()
         self.assertIn(B.gitignore_layout() + "\n# base-folder:end", gi)
         notes = B.stignore_layout({B.SYNC_NOTES: ["notes"]})            # the shipped template is the notes scope
-        self.assertIn("// base-folder:start v2\n" + notes + "\n// base-folder:end", st)
+        self.assertIn("// base-folder:start v3\n" + notes + "\n// base-folder:end", st)
         r = self.ok_env("layout", "--print")
         self.assertEqual(r.stdout, B.gitignore_layout() + "\n\n" + notes + "\n")
 
@@ -7027,7 +7027,7 @@ class Release177Tests(unittest.TestCase):
 
     # -- release
     def test_release_number_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.6")
+        self.assertEqual(B.RELEASE, "1.8.7")
         self.assertIn("## v1.8.4 - 2026-12-03", (REPO / "CHANGELOG.md").read_text())
         self.assertIn("## v1.8.0", (REPO / "CHANGELOG.md").read_text())
 
@@ -8172,13 +8172,13 @@ class NoDupTests(HomeBase):
         return mod
 
     def test_release_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.6")
+        self.assertEqual(B.RELEASE, "1.8.7")
         self.assertIn("## v1.8.5 - 2026-12-06", (REPO / "CHANGELOG.md").read_text())
 
     def test_agents_block_has_one_home_rule_and_one_change_log(self):
         a = (REPO / "AGENTS.md").read_text()
-        self.assertTrue(a.startswith("<!-- base-folder:start v2 -->"))
-        self.assertEqual(B.VERSION, "2")
+        self.assertTrue(a.startswith("<!-- base-folder:start v3 -->"))
+        self.assertEqual(B.VERSION, "3")
         for k in ("One home per kind", "wiki/projects", "wiki/me", "wiki/decisions", "plans/", "progress/agents.log",
                   "board/", "[[page]]", "grep its old value"):
             self.assertIn(k, a)
@@ -8348,3 +8348,98 @@ class NoDupTests(HomeBase):
         self.assertIn(".agents/skills/base-x/assets/t.md", out)
         self.assertIn("Installed by Skeleton Base `connect`", out[".agents/skills/base-x/SKILL.md"])
         self.assertFalse([k for k in out if "/.git/" in k or k.endswith("big.txt")])
+
+
+# ---------------------------------------------------------------- 1.8.7: one fact one page, structure guards
+class Release187Tests(HomeBase):
+    def rows(self, d=None):
+        return B.structure_rows(d or self.base)
+
+    def lvl_text(self, d=None):
+        return [(l, t) for l, t in self.rows(d)]
+
+    def test_release_and_changelog(self):
+        self.assertEqual(B.RELEASE, "1.8.7")
+        self.assertIn("## v1.8.7 - 2026-12-06", (REPO / "CHANGELOG.md").read_text())
+
+    def test_connect_rules_say_one_fact_one_page_and_facts_first(self):
+        a = B.pointer_body(self.base)
+        self.assertIn("One fact = one page", a)
+        self.assertIn("update that page and link to it", a)
+        self.assertIn("names the home page", a)
+        self.assertIn("the base gets the fact first", a)
+
+    def test_agents_board_section_is_optional(self):
+        a = (REPO / "AGENTS.md").read_text()
+        self.assertTrue(a.startswith("<!-- base-folder:start v3 -->"))
+        self.assertIn("tasks_home", a)
+        self.assertIn("external", a[a.index("## Board"):a.index("## Parallel sessions")])
+
+    def test_readme_in_raw_wiki_agents_is_skipped(self):
+        for d in ("raw", "wiki", "agents"):
+            self.write(self.base, f"{d}/README.md", "# readme\n\nno frontmatter\n")
+        self.assertNotIn("README", {p.stem for p in B.wiki_pages(self.base)})
+        self.assertFalse([p for p in B.raw_files(self.base) if p.name == "README.md"])
+        self.assertNotIn("README", B.roles(self.base))
+        r = self.brain(self.base, "lint")
+        self.assertNotIn("README", r.stdout + r.stderr)
+
+    def test_templates_and_tools_readme_ship(self):
+        for n in ("templates", "tools"):
+            t = (REPO / n / "README.md").read_text()
+            self.assertLessEqual(len(t.strip().splitlines()), 4)
+            self.assertTrue((self.base / n / "README.md").is_file(), n)
+        self.assertNotIn("raw material saved for later", dict(B.GUIDE_FOLDERS).get("sources", ""))
+
+    def plan(self, st="todo"):
+        return f"---\ntitle: P\nstatus: {st}\nupdated: 2026-11-11\n---\n\n# P\n\n## NOW\n- Done: a\n- Left: none\n"
+
+    def test_top_file_that_is_not_a_plan_warns_and_plans_keep_silences_it(self):
+        self.write(self.base, "plans/real.md", self.plan())
+        self.write(self.base, "plans/README.md", "# plans\n")
+        self.write(self.base, "plans/runbook.md", "# Runbook\n\nsteps\n")
+        rows = self.rows()
+        self.assertIn(("WARN", "plans/runbook.md is not a plan (no `status:` and no `## NOW`): move it, or list it in "
+                               ".brain/layout.json plans_keep"), rows)
+        self.assertFalse([t for _, t in rows if "plans/real.md" in t or "README" in t])
+        self.write(self.base, ".brain/layout.json", json.dumps({"plans_keep": ["runbook.md"]}))
+        self.assertFalse([t for _, t in self.rows() if "runbook" in t])
+        self.assertFalse([t for _, t in B.doctor_plans(self.base) if "runbook" in t])
+        self.assertNotIn("runbook", self.brain(self.base, "plans", "--print").stdout)
+        lint = self.brain(self.base, "lint")
+        self.assertNotIn("runbook", lint.stdout + lint.stderr)
+
+    def test_lint_and_doctor_show_the_plans_warning(self):
+        self.write(self.base, "plans/runbook.md", "# Runbook\n")
+        for cmd in ("lint", "doctor"):
+            r = self.brain(self.base, cmd)
+            self.assertIn("plans/runbook.md is not a plan", r.stdout + r.stderr, cmd)
+
+    def test_plans_subfolder_advisory(self):
+        self.write(self.base, "plans/2026-11-01-big-move.md", self.plan())
+        for n in ("big-move", "done", "stray", "kept"):
+            self.write(self.base, f"plans/{n}/x.txt", "x")
+        self.write(self.base, ".brain/layout.json", json.dumps({"plans_keep": ["kept"]}))
+        txt = "\n".join(f"{l} {t}" for l, t in self.rows())
+        self.assertIn("INFO plans/stray/ matches no plan", txt)
+        for n in ("big-move", "done", "kept"):
+            self.assertNotIn(f"plans/{n}/ matches", txt)
+
+    def test_new_wiki_folder_advisory(self):
+        for n in ("clients", "recipes", "mapped", "listed"):
+            self.write(self.base, f"wiki/{n}/a.md", PAGE.format(t=n, s="x", b="b"))
+        self.write(self.base, "wiki/how-this-base-works.md",
+                   "# map\n\n`mapped/` holds things.\n<!-- base-guide:start -->\n<!-- base-guide:end -->\n")
+        self.write(self.base, ".brain/layout.json", json.dumps({"wiki_dirs": ["listed"]}))
+        txt = "\n".join(f"{l} {t}" for l, t in self.rows())
+        self.assertIn("INFO wiki/recipes/ is not named on wiki/how-this-base-works.md", txt)
+        for n in ("clients", "mapped", "listed"):
+            self.assertNotIn(f"wiki/{n}/ is not named", txt)
+
+    def test_map_page_without_guide_markers_warns(self):
+        self.assertFalse([t for _, t in self.rows() if "base-guide" in t])
+        self.write(self.base, "wiki/how-this-base-works.md", "# map\n\nno markers\n")
+        rows = self.rows()
+        self.assertTrue(any(l == "WARN" and "base-guide" in t for l, t in rows), rows)
+        r = self.brain(self.base, "lint")
+        self.assertIn("base-guide", r.stdout + r.stderr)
