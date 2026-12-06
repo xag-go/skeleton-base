@@ -8398,8 +8398,10 @@ class Release187Tests(HomeBase):
         self.write(self.base, "plans/real.md", self.plan())
         self.write(self.base, "plans/README.md", "# plans\n")
         self.write(self.base, "plans/runbook.md", "# Runbook\n\nsteps\n")
+        self.write(self.base, "plans/half.md", "---\nstatus: waiting\n---\n\n# half a plan\n")
         rows = self.rows()
-        self.assertIn(("WARN", "plans/runbook.md is not a plan (no `status:` and no `## NOW`): move it, or list it in "
+        self.assertTrue(any(t.startswith("plans/half.md is not a plan") for _, t in rows), rows)
+        self.assertIn(("WARN", "plans/runbook.md is not a plan (a plan has `status:` and a `## NOW` block): move it, or list it in "
                                ".brain/layout.json plans_keep"), rows)
         self.assertFalse([t for _, t in rows if "plans/real.md" in t or "README" in t])
         self.write(self.base, ".brain/layout.json", json.dumps({"plans_keep": ["runbook.md"]}))
@@ -8416,7 +8418,7 @@ class Release187Tests(HomeBase):
             self.assertIn("plans/runbook.md is not a plan", r.stdout + r.stderr, cmd)
 
     def test_plans_subfolder_advisory(self):
-        self.write(self.base, "plans/2026-11-01-big-move.md", self.plan())
+        self.write(self.base, "plans/PLAN-2026-11-01-big-move.md", self.plan())
         for n in ("big-move", "done", "stray", "kept"):
             self.write(self.base, f"plans/{n}/x.txt", "x")
         self.write(self.base, ".brain/layout.json", json.dumps({"plans_keep": ["kept"]}))

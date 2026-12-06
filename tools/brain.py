@@ -13750,7 +13750,8 @@ NOW_HEAD = re.compile(r"^#{1,2}\s+(?:[^\n]*?\s)?NOW\b", re.M)
 
 
 def plan_slug(name):
-    return re.sub(r"^\d{4}-\d{2}-\d{2}-", "", pathlib.Path(name).stem if name.endswith(".md") else name)
+    n = pathlib.Path(name).stem if name.endswith(".md") else name
+    return re.sub(r"^(?:plan-)?(?:\d{4}-\d{2}-\d{2}-)?", "", n, flags=re.I).lower()
 
 
 def structure_rows(base):
@@ -13767,8 +13768,8 @@ def structure_rows(base):
                 continue
             t = read(p) or ""
             fm = frontmatter(t) or {}
-            if not fm.get("status") and not NOW_HEAD.search(t):
-                rows.append(("WARN", f"plans/{p.name} is not a plan (no `status:` and no `## NOW`): move it, or list it "
+            if not fm.get("status") or not NOW_HEAD.search(t):
+                rows.append(("WARN", f"plans/{p.name} is not a plan (a plan has `status:` and a `## NOW` block): move it, or list it "
                                      "in .brain/layout.json plans_keep"))
             else:
                 slugs.append(plan_slug(p.name))
