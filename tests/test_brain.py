@@ -3341,7 +3341,9 @@ class FileTests(FileBase):
         self.assertIn("pending: 0", st.stderr, st.stdout)
         self.assertNotIn(raw, st.stdout)
         lint = self.lint_ok()
-        self.assertIn("0 warning(s)", lint.stdout + lint.stderr)
+        self.assertIn("0 problem(s)", lint.stdout + lint.stderr)
+        other = [l for l in lint.stderr.splitlines() if l.startswith("warning:") and "no summary" not in l]
+        self.assertEqual(other, [], "only the 1.8.9 summary hint may warn here")
         man = json.loads((self.base / ".brain/manifest.json").read_text())
         self.assertEqual(man[raw]["pages"], ["wiki/index.md"], "a noop is recorded as done, page = wiki/index.md")
         filed = json.loads((self.base / ".brain/filed.json").read_text())
@@ -8505,3 +8507,177 @@ class Release188Tests(HomeBase):
         self.assertIn("skills/base-x/b09.bin", line)
         self.assertNotIn("b10.bin", line)
         self.assertIn("and 2 more", line)
+
+
+class SummaryStatusTests(Base):
+    """Shared brain, steps 1+2: status on any wiki page, superseded_by, valid_until, hot.md links to old pages,
+    the one-line summary (lint, index, MCP list_pages and search) and the templates that carry them."""
+
+    def setUp(self):
+        super().setUp()
+        self.d = self.fresh()
+
+    def pg(self, rel, fm="", body="Body text.", title=None):
+        t = title or pathlib.Path(rel).stem.replace("-", " ").capitalize()
+        self.write(self.d, rel, f"---\ntitle: {t}\nsources: [x]\nupdated: 2026-11-11\nscope: private\n{fm}---\n\n"
+                                f"# {t}\n\n{body}\n")
+
+    def hub(self, *stems):
+        """One hub page with a summary links every test page; hot.md links the hub, so nothing is an orphan."""
+        self.write(self.d, "wiki/hub.md", "---\ntitle: Hub\nsources: [x]\nupdated: 2026-11-11\nscope: private\n"
+                   "summary: Links the test pages.\n---\n\n# Hub\n\n" + " ".join(f"[[{s}]]" for s in stems) + "\n")
+        self.write(self.d, "hot.md", "# Now\n\n[[hub]]\n")
+
+    def lint(self):
+        r = self.brain(self.d, "lint")
+        return r.returncode, r.stderr
+
+    @staticmethod
+    def warnings(err):
+        return [l for l in err.splitlines() if l.startswith("warning: ")]
+
+    def test_archived_is_a_valid_status_on_any_page(self):
+        self.pg("wiki/concepts/old-idea.md", "status: archived\n")
+        self.hub("old-idea")
+        rc, err = self.lint()
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("bad status", err)
+
+    def test_bad_status_on_other_page_is_a_warning(self):
+        self.pg("wiki/people/pat.md", "status: maybe\n")
+        self.hub("pat")
+        rc, err = self.lint()
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(any("wiki/people/pat.md: bad status 'maybe'" in w for w in self.warnings(err)), err)
+
+    def test_bad_status_on_project_stays_an_error(self):
+        self.pg("wiki/projects/alpha.md", "status: maybe\n")
+        self.hub("alpha")
+        rc, err = self.lint()
+        self.assertEqual(rc, 2)
+        self.assertIn("wiki/projects/alpha.md: bad status 'maybe'", err)
+        self.assertNotIn("warning: wiki/projects/alpha.md: bad status", err)
+
+    def test_superseded_page_names_no_successor(self):
+        self.pg("wiki/concepts/old.md", "status: superseded\n")
+        self.hub("old")
+        rc, err = self.lint()
+        self.assertEqual(rc, 0, err)
+        self.assertIn("wiki/concepts/old.md: superseded page names no successor "
+                      "(add superseded_by: [[new-page]])", err)
+
+    def test_superseded_by_must_be_a_page(self):
+        self.pg("wiki/concepts/old.md", "status: superseded\nsuperseded_by: [[nowhere]]\n")
+        self.hub("old")
+        rc, err = self.lint()
+        self.assertEqual(rc, 2)
+        self.assertIn("wiki/concepts/old.md: superseded_by [[nowhere]] is not a page", err)
+
+    def test_superseded_chain_names_the_current_page(self):
+        self.pg("wiki/concepts/a.md", "status: superseded\nsuperseded_by: b\n")      # a plain name is allowed too
+        self.pg("wiki/concepts/b.md", "status: superseded\nsuperseded_by: [[c]]\n")
+        self.pg("wiki/concepts/c.md", "status: active\n")
+        self.hub("a", "b", "c")
+        rc, err = self.lint()
+        self.assertEqual(rc, 0, err)
+        self.assertIn("wiki/concepts/a.md: superseded_by [[b]] is itself superseded: the current page is [[c]]", err)
+
+    def test_superseded_chain_loop_stops(self):
+        self.pg("wiki/concepts/a.md", "status: superseded\nsuperseded_by: [[b]]\n")
+        self.pg("wiki/concepts/b.md", "status: superseded\nsuperseded_by: [[a]]\n")
+        self.hub("a", "b")
+        rc, err = self.lint()
+        self.assertEqual(rc, 0, err)
+        self.assertIn("is itself superseded and the chain has no current page", err)
+
+    def test_valid_until_format_and_passed_date(self):
+        self.pg("wiki/concepts/bad-date.md", "valid_until: next year\n")
+        self.pg("wiki/concepts/old-fact.md", "valid_until: 2020-01-01\n")
+        self.pg("wiki/concepts/archived-fact.md", "status: archived\nvalid_until: 2020-01-01\n")
+        self.hub("bad-date", "old-fact", "archived-fact")
+        rc, err = self.lint()
+        self.assertEqual(rc, 2)
+        self.assertIn("wiki/concepts/bad-date.md: 'valid_until' is not YYYY-MM-DD", err)
+        self.assertIn("wiki/concepts/old-fact.md: valid_until 2020-01-01 has passed: update the fact or set "
+                      "status: superseded", err)
+        self.assertNotIn("archived-fact.md: valid_until", err)
+
+    def test_hot_links_to_an_old_page_warn(self):
+        self.pg("wiki/concepts/a.md", "status: superseded\nsuperseded_by: [[b]]\n")
+        self.pg("wiki/concepts/b.md", "status: active\n")
+        self.hub("a", "b")
+        self.write(self.d, "hot.md", "# Now\n\n[[hub]] and [[a]]\n")
+        rc, err = self.lint()
+        self.assertEqual(rc, 0, err)
+        self.assertIn("hot.md links an old page [[a]] (superseded by [[b]])", err)
+
+    def test_glossary_explains_the_new_fields(self):
+        terms = dict(B.GLOSSARY_TERMS)
+        self.assertIn("archived", terms["status"])
+        self.assertIn("any page", terms["status"])
+        for k in ("superseded_by", "valid_until", "summary"):
+            self.assertIn(k, terms)
+
+    def test_pages_without_summary_get_one_aggregated_warning(self):
+        for i in range(12):
+            self.pg(f"wiki/concepts/p{i:02}.md")
+        self.pg("wiki/concepts/has.md", "summary: Has one.\n")
+        self.hub(*[f"p{i:02}" for i in range(12)], "has")
+        rc, err = self.lint()
+        self.assertEqual(rc, 0, err)
+        lines = [w for w in self.warnings(err) if "have no summary" in w]
+        self.assertEqual(len(lines), 1, err)
+        m = re.search(r"(\d+) pages have no summary: (.*) \(add `summary:` one line to their frontmatter\)", lines[0])
+        self.assertTrue(m, lines[0])
+        self.assertGreaterEqual(int(m.group(1)), 12)
+        self.assertEqual(m.group(2).count(".md"), 10, "the first ten paths only")
+        self.assertIn(" ...", m.group(2))
+        self.assertNotIn("wiki/concepts/has.md", lines[0])
+
+    def test_summary_missing_skips_index_log_generated_and_weekly(self):
+        self.pg("wiki/concepts/plain.md")
+        self.pg("wiki/weekly/2026-W49.md")
+        self.hub("plain")
+        miss = B.summary_missing(self.d)
+        self.assertIn("wiki/concepts/plain.md", miss)
+        self.assertNotIn("wiki/index.md", miss)
+        self.assertNotIn("wiki/log.md", miss)
+        self.assertNotIn("wiki/glossary.md", miss)
+        self.assertFalse(any(m.startswith("wiki/weekly/") for m in miss), miss)
+
+    def test_long_summary_warns(self):
+        self.pg("wiki/concepts/long.md", "summary: " + "x" * 210 + "\n")
+        self.hub("long")
+        rc, err = self.lint()
+        self.assertEqual(rc, 0, err)
+        self.assertIn("wiki/concepts/long.md: summary is 210 characters (over 200): shorten it", err)
+
+    def test_index_line_shows_the_summary(self):
+        self.pg("wiki/concepts/with-sum.md", "summary: Short one-line summary.\n", title="With summary")
+        self.pg("wiki/concepts/no-sum.md", title="No summary")
+        self.hub("with-sum", "no-sum")
+        self.assertEqual(self.brain(self.d, "index").returncode, 0)
+        lines = (self.d / "wiki/index.md").read_text().splitlines()
+        self.assertIn("- [[with-sum]] - With summary (2026-11-11) - Short one-line summary.", lines)
+        self.assertIn("- [[no-sum]] - No summary (2026-11-11)", lines)
+
+    def test_mcp_list_and_search_show_the_summary(self):
+        self.pg("wiki/concepts/with-sum.md", "summary: Short one-line summary.\n",
+                body="uniqueterm lives here.", title="With summary")
+        self.pg("wiki/concepts/no-sum.md", body="uniqueterm too.", title="No summary")
+        self.hub("with-sum", "no-sum")
+        srv = B.McpServer(self.d)
+        listing = srv.t_list_pages({"folder": "wiki/concepts"}).splitlines()
+        self.assertIn("wiki/concepts/with-sum.md | With summary | Short one-line summary.", listing)
+        self.assertIn("wiki/concepts/no-sum.md | No summary", listing)
+        hits = srv.t_search({"query": "uniqueterm"}).splitlines()
+        self.assertTrue(any(h.startswith("wiki/concepts/with-sum.md:") and "| summary: Short one-line summary."
+                            in h for h in hits), hits)
+        self.assertTrue(any(h.startswith("wiki/concepts/no-sum.md:") and "summary:" not in h for h in hits), hits)
+
+    def test_templates_carry_summary_and_superseded_hint(self):
+        for n in ("decision", "project", "person", "client", "source", "daily"):
+            t = (REPO / "templates" / f"{n}.md").read_text()
+            self.assertRegex(t, r"(?m)^title: .*\nsummary:", n)
+        for n in ("decision", "project"):
+            self.assertIn("# superseded_by: [[new-page]]", (REPO / "templates" / f"{n}.md").read_text(), n)

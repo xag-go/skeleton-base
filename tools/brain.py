@@ -283,7 +283,7 @@ def write(p, text):
     p.write_text(text, encoding="utf-8")
 
 
-PAGE_STATUS = ("active", "waiting", "paused", "superseded", "done")   # `status:` of project and decision pages
+PAGE_STATUS = ("active", "waiting", "paused", "superseded", "done", "archived")   # `status:` of any wiki page (1.8.9)
 WIKI_PAGE_WARN, README_WARN = 30000, 20000             # bytes: lint warns above these (1.7.4)
 
 
@@ -305,7 +305,13 @@ GLOSSARY_TERMS = [
     ("vault", "one folder outside the base that holds the secret files; the base keeps only links (`vault`)."),
     ("sync scope", "what Syncthing shares: notes (default) or all (`engine sync-scope`)."),
     ("scope", "who may see a page: private or workspaces (frontmatter `scope:`)."),
-    ("status", "the state of a project or decision page: active, waiting, paused, superseded or done."),
+    ("status", "the state of any page (frontmatter `status:`): active (the default), waiting, paused, superseded, "
+               "done or archived."),
+    ("superseded_by", "on a superseded page: the name of the page that replaces it (frontmatter `superseded_by:`)."),
+    ("valid_until", "the date (YYYY-MM-DD) until which a fact on a page holds; lint warns once it has passed "
+               "(frontmatter `valid_until:`)."),
+    ("summary", "one line on a page: what it holds, shown in the index and by the MCP list and search "
+               "(frontmatter `summary:`, 200 characters at most)."),
     ("supersedes", "on a decision page: the decision it replaces."),
     ("weekly", "the Sunday review in wiki/weekly/, written from the log and the doctor (`weekly`)."),
     ("hot.md", "the short file of what matters now; read first."),
@@ -1517,6 +1523,70 @@ def duplicate_facts(root, texts):
     return out
 
 
+def successor_of(fm):
+    """The page named by `superseded_by:` (`[[page]]` or a plain name), or ''."""
+    v = ((fm or {}).get("superseded_by") or "").strip()
+    m = LINK.search(v)
+    v = m.group(1).strip() if m else v
+    return v.split("/")[-1].removesuffix(".md")
+
+
+def summary_of(fm):
+    return ((fm or {}).get("summary") or "").strip()
+
+
+def chain_end(start, names, texts):
+    """Follow superseded_by from `start` while the pages are superseded; stop at a current page, a missing page or a loop."""
+    seen, cur = set(), start
+    while True:
+        seen.add(cur)
+        fm = frontmatter(texts[names[cur]]) or {}
+        nxt = successor_of(fm)
+        if fm.get("status") != "superseded" or not nxt or nxt not in names or nxt in seen:
+            return cur
+        cur = nxt
+
+
+def page_checks(p, fm, root, names, texts, errs, warns):
+    """1.8.9: status on any wiki page, superseded_by (a page that exists, and a current one), valid_until, summary."""
+    r, st = rel(p, root), fm.get("status")
+    if st and st not in PAGE_STATUS and not r.startswith(("wiki/projects/", "wiki/decisions/")):
+        warns.append(f"{r}: bad status '{st}' (use {' | '.join(PAGE_STATUS)})")
+    sup = successor_of(fm)
+    if st == "superseded" and not sup:
+        warns.append(f"{r}: superseded page names no successor (add superseded_by: [[new-page]])")
+    if sup:
+        if sup not in names:
+            errs.append(f"{r}: superseded_by [[{sup}]] is not a page")
+        elif (frontmatter(texts[names[sup]]) or {}).get("status") == "superseded":
+            end = chain_end(sup, names, texts)
+            if (frontmatter(texts[names[end]]) or {}).get("status") == "superseded":
+                warns.append(f"{r}: superseded_by [[{sup}]] is itself superseded and the chain has no current page")
+            else:
+                warns.append(f"{r}: superseded_by [[{sup}]] is itself superseded: the current page is [[{end}]]")
+    vu = fm.get("valid_until") or ""
+    if vu:
+        if not DATE.match(vu):
+            errs.append(f"{r}: 'valid_until' is not YYYY-MM-DD")
+        elif vu < today() and (st or "active") == "active":
+            warns.append(f"{r}: valid_until {vu} has passed: update the fact or set status: superseded")
+    sm = summary_of(fm)
+    if len(sm) > 200:
+        warns.append(f"{r}: summary is {len(sm)} characters (over 200): shorten it")
+
+
+def summary_missing(root):
+    """Wiki pages with no `summary:`; not the index, the log, the generated pages or wiki/weekly/."""
+    out = []
+    for p in wiki_pages(root):
+        r = rel(p, root)
+        if (p.parent == root / "wiki" and p.name in SPECIAL) or r in GENERATED_PAGES or r.startswith("wiki/weekly/"):
+            continue
+        if not summary_of(frontmatter(p.read_text(encoding="utf-8")) or {}):
+            out.append(r)
+    return out
+
+
 def lint(root):
     errs, warns = [], []
     names, texts = {}, {}
@@ -1565,6 +1635,7 @@ def lint(root):
         if fm is None:
             errs.append(f"{rel(p, root)}: missing frontmatter"); continue
         check_fm(p, fm, ("title", "sources", "updated", "scope"))
+        page_checks(p, fm, root, names, texts, errs, warns)
         for src in re.findall(r"raw/[^\s,\]\[]+", fm.get("sources", "")):
             if not (root / src).exists():
                 errs.append(f"{rel(p, root)}: source {src} does not exist")
@@ -1590,9 +1661,23 @@ def lint(root):
 
     for n, wp, empty in root_shadows(root):                # 1.7.7: an (empty) root note named like a wiki page
         errs.append(shadow_text(n, wp, empty))
+    miss = summary_missing(root)
+    if miss:
+        one = len(miss) == 1
+        warns.append(f"{len(miss)} page{'' if one else 's'} {'has' if one else 'have'} no summary: "
+                     f"{', '.join(miss[:10])}{' ...' if len(miss) > 10 else ''} "
+                     "(add `summary:` one line to their frontmatter)")
     hot = root / "hot.md"
     if hot.is_file():
-        check_links(hot, prose(hot.read_text(encoding="utf-8")))
+        hot_text = prose(hot.read_text(encoding="utf-8"))
+        check_links(hot, hot_text)
+        for l in dict.fromkeys(x.strip() for x in LINK.findall(hot_text)):      # 1.8.9: hot.md must not point at old pages
+            stem = l.split("/")[-1].removesuffix(".md")
+            hf = (frontmatter(texts[names[stem]]) or {}) if stem in names else {}
+            if hf.get("status") in ("superseded", "archived"):
+                sup = successor_of(hf)
+                tail = f"(superseded by [[{sup}]])" if sup else f"(status {hf['status']})"
+                warns.append(f"hot.md links an old page [[{stem}]] {tail}")
     else:
         errs.append("hot.md: missing")
 
@@ -1721,7 +1806,10 @@ def index_rows(root):
             continue
         fm = frontmatter(p.read_text(encoding="utf-8")) or {}
         sub = rel(p.parent, root / "wiki") if p.parent != root / "wiki" else "(top)"
-        groups.setdefault(sub, []).append(f"- [[{p.stem}]] - {fm.get('title', p.stem)} ({fm.get('updated', '?')})")
+        line = f"- [[{p.stem}]] - {fm.get('title', p.stem)} ({fm.get('updated', '?')})"
+        if summary_of(fm):
+            line += f" - {summary_of(fm)}"
+        groups.setdefault(sub, []).append(line)
     out = []
     for g in sorted(groups):
         out.append(f"\n### {g}\n")
@@ -8428,7 +8516,11 @@ class McpServer:
             raise ToolError(f"search failed: {e}")
         if not rows:
             return f"no hits for {q!r} in {n} files"
-        return "\n".join(f"{p}: {s}" for p, s in rows) + f"\n({len(rows)} hit(s) in {n} files)"
+        lines = []
+        for p, s in rows:
+            sm = summary_of(frontmatter(read(self.base / p) or "") or {})
+            lines.append(f"{p}: {s}" + (f" | summary: {sm}" if sm else ""))
+        return "\n".join(lines) + f"\n({len(rows)} hit(s) in {n} files)"
 
     def t_list_pages(self, a):
         folder = a.get("folder") or ""
@@ -8445,7 +8537,7 @@ class McpServer:
                 continue
             t = read(f) or ""
             fm = frontmatter(t) or {}
-            rows.append(f"{r} | {page_title(t, fm, f.stem)}")
+            rows.append(f"{r} | {page_title(t, fm, f.stem)}" + (f" | {summary_of(fm)}" if summary_of(fm) else ""))
         more = f"\n... {len(rows) - lim} more (use folder)" if len(rows) > lim else ""
         return ("\n".join(rows[:lim]) + more) if rows else "no pages" + (f" in {folder}" if folder else "")
 
