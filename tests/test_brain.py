@@ -9363,3 +9363,28 @@ class YamlToolIdTests(unittest.TestCase):
         new, undo, note = B.yaml_apply(text, "mcp_servers", self.NEW)
         self.assertIsNone(new)
         self.assertIn("by hand", note)
+
+
+class YamlReconnectTests(ToolHome):
+    """1.8.10 end to end: a Hermes config holding the entry an older release wrote (no --tool), or that entry plus
+    the 1.8.9 duplicate, ends with exactly ONE skeleton-base entry that carries --tool hermes after `connect`."""
+
+    def hermes_entries(self):
+        t = (self.home / ".hermes/config.yaml").read_text()
+        return [l for l in t.splitlines() if l.strip().startswith("skeleton-base:")]
+
+    def test_old_and_doubled_hermes_entries_end_as_one(self):
+        b = str(self.base)
+        old = json.dumps({"command": "python3", "args": [f"{b}/tools/brain.py", "mcp", "--base", b]})
+        new = json.dumps({"command": "python3", "args": [f"{b}/tools/brain.py", "mcp", "--base", b, "--tool", "hermes"]})
+        for start in (f"model: x\nmcp_servers:\n  skeleton-base: {old}\n",
+                      f"model: x\nmcp_servers:\n  skeleton-base: {new}\n  skeleton-base: {old}\n"):
+            (self.home / ".hermes").mkdir(exist_ok=True)
+            (self.home / ".hermes/config.yaml").write_text(start)
+            self.ok("connect", "--mcp")
+            lines = self.hermes_entries()
+            self.assertEqual(len(lines), 1, lines)
+            self.assertIn('"--tool", "hermes"', lines[0])
+            self.ok("connect", "--mcp")                          # idempotent
+            self.assertEqual(len(self.hermes_entries()), 1)
+            self.ok("disconnect")
