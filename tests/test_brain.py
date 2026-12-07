@@ -9527,3 +9527,26 @@ class HermesProfilesMcpTests(ToolHome):
                 r = self.hb("mcp", "--base", str(self.base), "--tool", bad)
                 self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
                 self.assertIn("unknown --tool", r.stderr)
+
+
+class HermesProfilesReviewTests(unittest.TestCase):
+    """1.8.11 review: a profile copied from the main config gets its own id; a symlinked config.yaml is skipped."""
+    MAIN = 'skeleton-base: {"command": "python3", "args": ["/b/tools/brain.py", "mcp", "--base", "/b", "--tool", "hermes"]}'
+    PROF = 'skeleton-base: {"command": "python3", "args": ["/b/tools/brain.py", "mcp", "--base", "/b", "--tool", "hermes-brother"]}'
+
+    def test_copied_main_entry_becomes_the_profile_entry(self):
+        text = "mcp_servers:\n  " + self.MAIN + "\n  other: {}\n"
+        new, undo, note = B.yaml_apply(text, "mcp_servers", self.PROF)
+        self.assertIsNone(note)
+        self.assertEqual(new.count("skeleton-base:"), 1)
+        self.assertIn('"--tool", "hermes-brother"', new)
+        self.assertIn("  other: {}", new)
+        self.assertEqual(B.yaml_undo(new, {"line": self.PROF, "key": "mcp_servers", **undo}), text)
+
+    def test_symlinked_profile_config_is_skipped(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            (d / "a").mkdir(); (d / "a/config.yaml").write_text("x: 1\n")
+            (d / "b").mkdir(); (d / "b/config.yaml").symlink_to(d / "a/config.yaml")
+            self.assertEqual([n for n, _ in B.hermes_profiles(d)], ["a"])

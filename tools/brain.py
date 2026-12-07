@@ -5461,6 +5461,12 @@ def yaml_children(lines, key):
     return out
 
 
+def gen_form(l):
+    """A YAML entry line without its --tool id: the same generated entry for another tool (a Hermes profile copied
+    from the main config keeps `--tool hermes`) or from an older release (no --tool) compares equal (1.8.11)."""
+    return re.sub(r', "--tool", "[^"]*"', "", l.strip())
+
+
 def yaml_apply(text, key, line):
     """Minimal-safe YAML edit: one line (`name: {flow map}` or `- item`) added as the first child of the
     top-level block `key:` (created at the end when missing). Refused (note) for anything else: a flow value
@@ -5475,13 +5481,13 @@ def yaml_apply(text, key, line):
     top0 = [i for i, l in enumerate(lines) if re.match(YAML_TOP.format(re.escape(key)), l)]
     block = yaml_children(lines, key)                             # direct children of `key:` only (never a prompt text)
     if any(lines[j].strip() == line.strip() for j in block):
-        olds = [j for j in block if prev != line and lines[j].strip() == prev.strip()]
+        olds = [j for j in block if lines[j].strip() != line.strip() and gen_form(lines[j]) == prev.strip()]
         if not olds:
             return None, None, None
         old = lines[olds[0]]                                      # both there (1.8.9 added a second line): drop the old
         del lines[olds[0]]
         return "\n".join(lines), {"insert": "", "replaced": old}, None
-    olds = [j for j in block if prev != line and lines[j].strip() == prev.strip()]
+    olds = [j for j in block if lines[j].strip() != line.strip() and gen_form(lines[j]) == prev.strip()]
     if olds:                                                      # the old generated entry: replace it in place
         old = lines[olds[0]]
         lines[olds[0]] = old[:len(old) - len(old.lstrip())] + line.strip()
@@ -5884,7 +5890,8 @@ def hermes_profiles(profiles_dir):
         return []
     out = []
     for p in sorted(root.iterdir()):
-        if p.name.startswith(".") or p.is_symlink() or not p.is_dir() or not (p / "config.yaml").is_file():
+        cfg = p / "config.yaml"                          # a symlinked config.yaml would write another profile's file
+        if p.name.startswith(".") or p.is_symlink() or not p.is_dir() or cfg.is_symlink() or not cfg.is_file():
             continue
         if re.fullmatch(r"[a-z0-9][a-z0-9_-]*", p.name):
             out.append((p.name, p))
@@ -13085,9 +13092,11 @@ def doctor(base, strict=False):
         for name, pdir in hermes_profiles(pathlib.Path(home) / tool_path(".hermes/profiles", home)):   # its own dir (HERMES_HOME)
             cfg = pdir / "config.yaml"
             lines = (read(cfg) or "").split("\n")
-            if not any(lines[j].strip().startswith(f"{MCP_NAME}:") for j in yaml_children(lines, "mcp_servers")):
+            want = f'"--tool", "hermes-{name}"'
+            if not any(lines[j].strip().startswith(f"{MCP_NAME}:") and want in lines[j]
+                       for j in yaml_children(lines, "mcp_servers")):
                 rows.append(("WARN", f"Hermes profile {name}: no {MCP_NAME} MCP entry in {home_rel(cfg, home)} "
-                                     "(connect --mcp adds it)"))
+                                     "(or not with --tool hermes-{name}; connect --mcp adds it)"))
     presets = {os.path.normpath(str(base / "engines" / n)) for n in reg_load(base, ENGINES_REG).get("preset") or {}}
     for key, d, where in configured_dirs(home):
         if os.path.realpath(d) in guarded:
