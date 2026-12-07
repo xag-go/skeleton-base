@@ -8651,13 +8651,22 @@ Tools: recent, now, search, list_pages, read_page, save_note (not in read-only m
 
 
 def has_surrogate(v):
-    """True when a decoded JSON value holds an unpaired surrogate (in a string, a key or a list/dict item)."""
-    if isinstance(v, str):
-        try:
-            v.encode("utf-8")
-        except UnicodeEncodeError:
-            return True
-        return False
+    """True when a decoded JSON value holds an unpaired surrogate (in a string, a key or a list/dict item).
+    Iterative: a deeply nested request cannot exhaust the stack (1.8.9 review round 3)."""
+    stack = [v]
+    while stack:
+        x = stack.pop()
+        if isinstance(x, str):
+            try:
+                x.encode("utf-8")
+            except UnicodeEncodeError:
+                return True
+        elif isinstance(x, dict):
+            stack.extend(x.keys())
+            stack.extend(x.values())
+        elif isinstance(x, list):
+            stack.extend(x)
+    return False
     if isinstance(v, dict):
         return any(has_surrogate(k) or has_surrogate(x) for k, x in v.items())
     if isinstance(v, list):

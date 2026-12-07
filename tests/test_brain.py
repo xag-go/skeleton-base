@@ -9012,10 +9012,12 @@ class CodexFixes189Tests(Base):
     # 3. unpaired surrogate in save_note is a tool error, the server keeps running
     def test_save_note_rejects_lone_surrogate(self):
         s = McpSession(self.base)
-        text, err = s.tool("save_note", title="test", text="\ud800")
-        self.assertTrue(err, text)
-        text2, err2 = s.tool("save_note", title="\ud800", text="fine")
-        self.assertTrue(err2, text2)
+        for args in ({"title": "test", "text": "\ud800"}, {"title": "\ud800", "text": "fine"}):
+            r = s.raw((json.dumps({"jsonrpc": "2.0", "id": 99, "method": "tools/call",
+                                   "params": {"name": "save_note", "arguments": args}}) + "\n").encode())
+            self.assertIn("error", r)                    # refused at the JSON-RPC boundary (round 2), nothing saved
+        self.assertFalse((self.base / "raw" / "inbox" / "mcp").exists() and
+                         any((self.base / "raw" / "inbox" / "mcp").iterdir()))
         who, err3 = s.tool("whoami")
         self.assertFalse(err3)
         self.assertIn("tool:", who)
@@ -9195,7 +9197,7 @@ class CodexFixes189Tests(Base):
         self.assertNotIn("wiki/secrets.md", miss)
 
 
-class CodexFixes189Tests(ToolHome):
+class CodexFixesRound2Tests(ToolHome):
     """1.8.9 Codex review round 2 (fixes A-I)."""
 
     def session(self, *extra):
@@ -9320,3 +9322,15 @@ class CodexFixes189Tests(ToolHome):
         self.assertIn("agents/x.md", lines[0])
         self.assertIn("Fix\x1efake\tsub", lines[1])
         self.assertIn("AGENTS.md", lines[1])
+
+
+class CodexFixesRound3Tests(unittest.TestCase):
+    def test_deeply_nested_request_does_not_exhaust_the_stack(self):
+        v = "x"
+        for _ in range(5000):
+            v = [v]
+        self.assertFalse(B.has_surrogate({"params": {"pad": v}}))
+        v = "\ud800"
+        for _ in range(5000):
+            v = [v]
+        self.assertTrue(B.has_surrogate(v))
