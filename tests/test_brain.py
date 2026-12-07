@@ -8662,7 +8662,7 @@ class SummaryStatusTests(Base):
         self.hub("with-sum", "no-sum")
         self.assertEqual(self.brain(self.d, "index").returncode, 0)
         lines = (self.d / "wiki/index.md").read_text().splitlines()
-        self.assertIn("- [[with-sum]] - With summary (2026-11-11) - Short one-line summary.", lines)
+        self.assertIn("- [[with-sum]] - Short one-line summary. (2026-11-11)", lines)
         self.assertIn("- [[no-sum]] - No summary (2026-11-11)", lines)
 
     def test_mcp_list_and_search_show_the_summary(self):
@@ -9388,3 +9388,16 @@ class YamlReconnectTests(ToolHome):
             self.ok("connect", "--mcp")                          # idempotent
             self.assertEqual(len(self.hermes_entries()), 1)
             self.ok("disconnect")
+
+
+class GeneratedPageSizeTests(Base):
+    """1.8.10: lint never says "split it" for a page the program rebuilds (index, sessions...)."""
+
+    def test_generated_pages_get_no_split_warning(self):
+        d = self.fresh("base")
+        big = "x " * 20000
+        (d / "wiki/sessions.md").write_text("---\ntitle: Sessions\nsources: [x]\nupdated: 2026-12-07\nscope: private\n---\n\n" + big)
+        r = self.brain(d, "lint")
+        self.assertNotIn("sessions.md: 40 KB", r.stdout + r.stderr)
+        self.assertNotIn("split it", r.stdout + r.stderr)
+        self.assertNotIn("have no summary", r.stdout + r.stderr)

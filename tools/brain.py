@@ -318,7 +318,7 @@ GLOSSARY_TERMS = [
     ("superseded_by", "on a superseded page: the name of the page that replaces it (frontmatter `superseded_by:`)."),
     ("valid_until", "the date (YYYY-MM-DD) until which a fact on a page holds; lint warns once it has passed "
                "(frontmatter `valid_until:`)."),
-    ("summary", "one line on a page: what it holds (not its state: no status, version or date that changes), shown in the index and by the MCP list and search "
+    ("summary", "one line on a page: what it holds (not its state: no status, version or date that changes), shown in the index instead of the title and by the MCP list and search "
                "(frontmatter `summary:`, 200 characters at most)."),
     ("supersedes", "on a decision page: the decision it replaces."),
     ("weekly", "the Sunday review in wiki/weekly/, written from the log and the doctor (`weekly`)."),
@@ -1918,6 +1918,8 @@ def lint(root):
             errs.append(f"{rel(p, root)}: orphan (no inbound links; link it or run index)")
 
     for p in wiki_pages(root):
+        if rel(p, root) in GENERATED_PAGES or p == root / "wiki" / "index.md":   # 1.8.10: rebuilt by the program, not split by hand
+            continue
         if p.stat().st_size > WIKI_PAGE_WARN:
             warns.append(f"{rel(p, root)}: {p.stat().st_size // 1000} KB, over {WIKI_PAGE_WARN // 1000} KB: split it")
     if (root / "README.md").is_file() and (root / "README.md").stat().st_size > README_WARN:
@@ -1988,9 +1990,8 @@ def index_rows(root):
             continue
         fm = frontmatter(p.read_text(encoding="utf-8")) or {}
         sub = rel(p.parent, root / "wiki") if p.parent != root / "wiki" else "(top)"
-        line = f"- [[{p.stem}]] - {fm.get('title', p.stem)} ({fm.get('updated', '?')})"
-        if summary_of(fm):
-            line += f" - {summary_of(fm)}"
+        # 1.8.10: the summary replaces the title when there is one (the index stays small enough to read)
+        line = f"- [[{p.stem}]] - {summary_of(fm) or fm.get('title', p.stem)} ({fm.get('updated', '?')})"
         groups.setdefault(sub, []).append(line)
     out = []
     for g in sorted(groups):
