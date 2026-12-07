@@ -2855,7 +2855,7 @@ class EveryToolTests(ToolHome):
         # MCP (--mcp): each tool's own config, once (Devin, Grok and Warp import ~/.claude.json)
         plain = [f"{b}/tools/brain.py", "mcp", "--base", b]
 
-        def srv_for(tid=None):     # --tool <id> only for the tools connect knows (TOOL_IDS)
+        def srv_for(tid=None):     # 1.8.9 fix 4: every host connect knows gets its --tool id (TOOLS keys)
             return {"command": "python3", "args": [*plain, *(["--tool", tid] if tid else [])]}
         srv = srv_for("claude-code")
         self.assertEqual(self.j(".claude.json")["mcpServers"]["skeleton-base"], {"type": "stdio", **srv, "env": {}})
@@ -2863,17 +2863,17 @@ class EveryToolTests(ToolHome):
         import tomllib
         self.assertEqual(tomllib.loads((h / ".codex/config.toml").read_text())["mcp_servers"]["skeleton-base"], srv_for("codex"))
         for f, tid in ((".gemini/settings.json", "gemini"), (".qwen/settings.json", "qwen"),
-                       (".cursor/mcp.json", "cursor"), (".kiro/settings/mcp.json", None),
-                       (".junie/mcp/mcp.json", None), (".config/Claude/claude_desktop_config.json", None)):
+                       (".cursor/mcp.json", "cursor"), (".kiro/settings/mcp.json", "kiro"),
+                       (".junie/mcp/mcp.json", "junie"), (".config/Claude/claude_desktop_config.json", "claude")):
             self.assertEqual(self.j(f)["mcpServers"]["skeleton-base"], srv_for(tid), f)
         self.assertEqual(self.j(".config/Claude/claude_desktop_config.json")["mcpServers"]["fs"], {"command": "npx"})
         self.assertEqual(self.j(".copilot/mcp-config.json")["mcpServers"]["skeleton-base"],
                          {"type": "local", **srv_for("copilot"), "tools": ["*"]})
-        self.assertEqual(self.j(".factory/mcp.json")["mcpServers"]["skeleton-base"], {"type": "stdio", **srv_for()})
+        self.assertEqual(self.j(".factory/mcp.json")["mcpServers"]["skeleton-base"], {"type": "stdio", **srv_for("factory")})
         self.assertEqual(self.j(".cline/data/settings/cline_mcp_settings.json")["mcpServers"]["skeleton-base"],
-                         {**srv_for(), "disabled": False})
-        self.assertEqual(self.j(".config/amp/settings.json")["amp.mcpServers"]["skeleton-base"], srv_for())
-        self.assertEqual(self.j(".config/zed/settings.json")["context_servers"]["skeleton-base"], {**srv_for(), "env": {}})
+                         {**srv_for("cline"), "disabled": False})
+        self.assertEqual(self.j(".config/amp/settings.json")["amp.mcpServers"]["skeleton-base"], srv_for("amp"))
+        self.assertEqual(self.j(".config/zed/settings.json")["context_servers"]["skeleton-base"], {**srv_for("zed"), "env": {}})
         self.assertEqual(self.j(".config/kilo/kilo.jsonc")["mcp"]["skeleton-base"],
                          {"type": "local", "command": ["python3", *plain, "--tool", "kilo"], "enabled": True})
         self.assertEqual(self.j(".config/opencode/opencode.json")["mcp"]["servers"]["skeleton-base"],
@@ -8949,3 +8949,247 @@ class TidyCandidatesTests(Base):
         self.assertIn("## Tidy candidates", page)
         self.assertLess(page.index("## Tidy candidates"), page.index("## Next"))
         self.assertIn("- [[uses]] links [[old-tool]]", page)
+
+
+class CodexFixes189Tests(Base):
+    """1.8.9 Codex review fixes: symlinked inbox, MCP search and save_note encoding, tool ids, Codex re-connect,
+    quoted frontmatter scalars, wiki write gate, consolidate chains, stale_days, valid_until dates, git output,
+    lint quote cache."""
+
+    NOW = dt.datetime(2026, 12, 7, 8, 0)
+
+    def setUp(self):
+        super().setUp()
+        self.base = self.fresh("base")
+
+    def page(self, rel, fm="", body="Body text.", updated="2026-11-01"):
+        self.write(self.base, "wiki/" + rel, "---\ntitle: T\nsources: [notes]\nupdated: " + updated +
+                   "\nscope: private\nsummary: Test page.\n" + fm + "---\n\n# T\n\n" + body + "\n")
+
+    def lint(self):
+        r = self.brain(self.base, "lint")
+        return r.returncode, r.stdout + r.stderr
+
+    # 1. save_note refuses a symlinked inbox
+    def test_save_note_refuses_symlinked_inbox(self):
+        outside = self.tmp / "elsewhere"
+        outside.mkdir()
+        inbox = self.base / "raw" / "inbox"
+        inbox.mkdir(parents=True, exist_ok=True)
+        mcp_dir = inbox / "mcp"
+        if mcp_dir.is_dir():
+            shutil.rmtree(mcp_dir)
+        os.symlink(outside, mcp_dir)
+        s = McpSession(self.base)
+        text, err = s.tool("save_note", title="Link test", text="Fact one.")
+        s.close()
+        self.assertTrue(err, text)
+        self.assertEqual(list(outside.iterdir()), [], "nothing written through the symlink")
+
+    def test_save_note_refuses_symlinked_raw(self):
+        outside = self.tmp / "raw-elsewhere"
+        outside.mkdir()
+        raw = self.base / "raw"
+        shutil.rmtree(raw)
+        os.symlink(outside, raw)
+        s = McpSession(self.base)
+        text, err = s.tool("save_note", title="Link test", text="Fact one.")
+        s.close()
+        self.assertTrue(err, text)
+        self.assertEqual(list(outside.rglob("*")), [])
+
+    # 2. MCP search must not die on bad UTF-8
+    def test_search_survives_invalid_utf8_page(self):
+        (self.base / "raw" / "bad.txt").write_bytes(b"needle \xff here\n")
+        s = McpSession(self.base)
+        text, err = s.tool("search", query="needle")
+        alive, _ = s.tool("whoami")
+        s.close()
+        self.assertFalse(err, text)
+        self.assertIn("raw/bad.txt", text)
+        self.assertIn("base", alive)
+
+    # 3. unpaired surrogate in save_note is a tool error, the server keeps running
+    def test_save_note_rejects_lone_surrogate(self):
+        s = McpSession(self.base)
+        text, err = s.tool("save_note", title="test", text="\ud800")
+        self.assertTrue(err, text)
+        text2, err2 = s.tool("save_note", title="\ud800", text="fine")
+        self.assertTrue(err2, text2)
+        who, err3 = s.tool("whoami")
+        self.assertFalse(err3)
+        self.assertIn("tool:", who)
+        self.assertEqual(s.close(), 0)
+
+    # 4. every host connect knows gets a --tool id; mcp accepts it
+    def test_every_connect_host_gets_an_id(self):
+        self.assertEqual(B._host_id(".config/amp"), "amp")
+        self.assertEqual(B._host_id(".config/zed"), "zed")
+        self.assertEqual(B._host_id(".claude"), "claude-code")
+        for k in B.TOOLS:
+            self.assertTrue(B._host_id(k), k)
+        r = run(self.base / "tools" / "brain.py", "mcp", "--base", self.base, "--tool", "amp", inp="")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("unknown --tool", r.stderr)
+
+    # 6. Codex re-connect migrates the pre-1.8.9 args instead of reporting a conflict
+    def test_toml_old_generated_table_is_migrated(self):
+        import tomllib
+        old = B.mcp_args(self.base)
+        text = ('# mine\nmodel = "m"\n\n[mcp_servers.skeleton-base]\ncommand = "python3"\n'
+                f"args = {json.dumps(old)}\n")
+        new_items = {"command": "python3", "args": B.mcp_args(self.base, "codex")}
+        out, undo, note = B.toml_table_add(text, "mcp_servers.skeleton-base", new_items,
+                                           old={"command": "python3", "args": old})
+        self.assertIsNone(note, note)
+        self.assertEqual(tomllib.loads(out)["mcp_servers"]["skeleton-base"]["args"], new_items["args"])
+        self.assertEqual(tomllib.loads(out)["model"], "m")
+        self.assertTrue(out.startswith("# mine\n"))
+
+    def test_toml_other_args_stay_a_conflict(self):
+        text = '[mcp_servers.skeleton-base]\ncommand = "python3"\nargs = ["/other/tools/brain.py"]\n'
+        out, undo, note = B.toml_table_add(text, "mcp_servers.skeleton-base",
+                                           {"command": "python3", "args": B.mcp_args(self.base, "codex")},
+                                           old={"command": "python3", "args": B.mcp_args(self.base)})
+        self.assertIsNone(out)
+        self.assertIn("left alone", note)
+
+    def test_json_old_generated_entry_is_migrated(self):
+        old = {"type": "stdio", "command": "python3", "args": B.mcp_args(self.base), "env": {}}
+        new = {"type": "stdio", "command": "python3", "args": B.mcp_args(self.base, "claude-code"), "env": {}}
+        text = json.dumps({"mcpServers": {"skeleton-base": old}}, indent=2) + "\n"
+        out, undo, note = B.jsonc_apply(text, {"op": "set", "path": ["mcpServers"], "key": "skeleton-base",
+                                               "value": new, "old": old})
+        self.assertIsNone(note, note)
+        self.assertEqual(json.loads(out)["mcpServers"]["skeleton-base"], new)
+
+    # 7. quoted scalars in frontmatter
+    def test_fm_scalar_strips_one_pair_of_quotes(self):
+        self.assertEqual(B.fm_scalar({"status": '"superseded"'}, "status"), "superseded")
+        self.assertEqual(B.fm_scalar({"valid_until": "'2026-01-01'"}, "valid_until"), "2026-01-01")
+        self.assertEqual(B.fm_scalar({"status": "  active  "}, "status"), "active")
+        self.assertEqual(B.fm_scalar({}, "status"), "")
+        self.assertEqual(B.frontmatter("---\nstatus: \"x\"\n---\n")["status"], '"x"', "frontmatter() unchanged")
+
+    def test_quoted_status_and_valid_until_are_honoured(self):
+        self.page("projects/old.md", fm='status: "superseded"\nsuperseded_by: "[[new]]"\n')
+        self.page("projects/new.md")
+        self.page("projects/price.md", fm="valid_until: '2026-01-01'\n")
+        out = B.tidy_candidates(self.base, self.NOW)
+        self.assertIn("- [[price]] valid_until 2026-01-01 has passed", out)
+        self.page("projects/uses.md", body="We use [[old]].")
+        self.assertIn("- [[uses]] links [[old]], replaced by [[new]]: point the link to [[new]] "
+                      "if it means the current fact", B.tidy_candidates(self.base, self.NOW))
+
+    # 9. wiki gate uses the lint frontmatter parser and needs non-empty values
+    def gate(self, content, rel="wiki/people/ana.md", tool="Write"):
+        ti = {"file_path": str(self.base / rel)}
+        if content is not None:
+            ti["content"] = content
+        r = run(self.base / "tools" / "brain.py", "plan-gate", "--base", self.base,
+                inp=json.dumps({"tool_name": tool, "tool_input": ti, "cwd": str(self.base)}))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    GOOD = "---\ntitle: Ana\nsources: []\nupdated: 2026-12-07\nscope: private\n---\n\n# Ana\n"
+
+    def test_indented_key_does_not_count_for_the_gate(self):
+        bad = self.GOOD.replace("title: Ana", "  title: Ana")
+        out = self.gate(bad)
+        self.assertIn("deny", out)
+        self.assertIn("title", out)
+
+    def test_empty_required_value_is_denied(self):
+        out = self.gate(self.GOOD.replace("title: Ana", "title:"))
+        self.assertIn("deny", out)
+        self.assertIn("title", out)
+
+    # 10. a Write without string content is not judged
+    def test_write_without_content_is_allowed(self):
+        self.assertEqual(self.gate(None), "")
+        self.assertEqual(self.gate(42), "")
+
+    # 11. consolidate proposes only a current end of the chain
+    def test_chain_proposes_the_current_end(self):
+        self.page("projects/old.md", fm='status: superseded\nsuperseded_by: [[middle]]\n')
+        self.page("projects/middle.md", fm='status: superseded\nsuperseded_by: [[current]]\n')
+        self.page("projects/current.md")
+        self.page("projects/uses.md", body="We use [[old]].")
+        out = B.tidy_candidates(self.base, self.NOW)
+        self.assertIn("- [[uses]] links [[old]], replaced by [[current]]: point the link to [[current]] "
+                      "if it means the current fact", out)
+
+    def test_loop_or_archived_end_gives_no_line(self):
+        self.page("projects/old.md", fm='status: superseded\nsuperseded_by: [[middle]]\n')
+        self.page("projects/middle.md", fm='status: superseded\nsuperseded_by: [[old]]\n')
+        self.page("projects/gone.md", fm='status: superseded\nsuperseded_by: [[arch]]\n')
+        self.page("projects/arch.md", fm="status: archived\n")
+        self.page("projects/uses.md", body="We use [[old]] and [[gone]].")
+        out = B.tidy_candidates(self.base, self.NOW)
+        self.assertFalse(any("uses" in l and "replaced" in l for l in out), out)
+        code, text = self.lint()
+        self.assertIn("no current page", text)
+
+    # 12. stale_days clamp
+    def test_stale_days_is_clamped_and_never_raises(self):
+        self.write(self.base, ".brain/layout.json", '{"stale_days": 10000000000}')
+        self.assertEqual(B.stale_days_of(self.base), 36500)
+        self.write(self.base, ".brain/layout.json", '{"stale_days": -4}')
+        self.assertEqual(B.stale_days_of(self.base), 1)
+        self.write(self.base, ".brain/layout.json", '{"stale_days": "x"}')
+        self.assertEqual(B.stale_days_of(self.base), 180)
+        self.write(self.base, ".brain/layout.json", '{"stale_days": 10000000000}')
+        self.page("projects/x.md", updated="2026-11-01")
+        B.tidy_candidates(self.base, self.NOW)          # must not raise
+
+    # 13. valid_until must be a real date
+    def test_impossible_date_is_a_lint_error_and_not_expired(self):
+        self.page("projects/bad.md", fm="valid_until: 2026-02-31\n")
+        self.write(self.base, "hot.md", "# Now\n\n[[bad]]\n")
+        code, text = self.lint()
+        self.assertIn("valid_until is not a real date", text)
+        self.assertFalse(any("bad" in l and "has passed" in l for l in B.tidy_candidates(self.base, self.NOW)))
+
+    # 14. git output with invalid UTF-8 does not abort the weekly rule-file lines
+    def test_rule_files_lines_survive_bad_utf8_subject(self):
+        base = self.base
+        env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@x.invalid",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@x.invalid")
+        subprocess.run(["git", "-C", str(base), "init", "-q"], check=True, env=env)
+        (base / "AGENTS.md").write_text("rules\n")
+        subprocess.run(["git", "-C", str(base), "add", "AGENTS.md"], check=True, env=env)
+        msg = self.tmp / "msg.txt"
+        msg.write_bytes(b"rules \xff bad subject\n")
+        subprocess.run(["git", "-C", str(base), "commit", "-q", "-F", str(msg)], check=True, env=env)
+        lines = B.rule_files_lines(base, dt.datetime.now())
+        self.assertIsNotNone(lines)
+        self.assertTrue(any("bad subject" in l and "AGENTS.md" in l for l in lines), lines)
+
+    # 15. lint reads a quoted source once, not once per citation
+    def test_lint_reads_each_quote_source_once(self):
+        src = self.base / "raw" / "big-source.md"
+        src.write_text("alpha beta gamma. " * 50)
+        for i in range(6):
+            self.page(f"projects/cite{i}.md", body="".join(f'> "alpha beta gamma." - raw/big-source.md\n' for _ in range(3)))
+        real = pathlib.Path.read_text
+        calls = []
+
+        def counting(self_, *a, **k):
+            if self_.name == "big-source.md":
+                calls.append(1)
+            return real(self_, *a, **k)
+        with mock.patch.object(pathlib.Path, "read_text", counting):
+            B.lint_errors(self.base)
+        self.assertLessEqual(len(calls), 1, len(calls))
+
+    def test_program_written_pages_need_no_summary(self):
+        self.write(self.base, "wiki/projects/plain.md", "---\ntitle: P\nsources: [notes]\nupdated: 2026-12-07\n"
+                   "scope: private\n---\n\n# P\n")
+        self.write(self.base, "wiki/unsorted.md", "---\ntitle: U\nsources: [brain.py file]\nupdated: 2026-12-07\n"
+                   "scope: private\n---\n\n# U\n")
+        self.write(self.base, "wiki/secrets.md", "---\ntitle: S\nsources: [vault]\nupdated: 2026-12-07\n"
+                   "scope: private\n---\n\n# S\n")
+        miss = B.summary_missing(self.base)
+        self.assertIn("wiki/projects/plain.md", miss)
+        self.assertNotIn("wiki/unsorted.md", miss)
+        self.assertNotIn("wiki/secrets.md", miss)

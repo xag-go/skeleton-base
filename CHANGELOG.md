@@ -21,6 +21,7 @@ learns the rules from the MCP server. Nothing is moved or deleted by these check
   folder (clients, people, projects, decisions, sops, weekly are made by their first page). Fail-open.
 - Weekly review: "Rule files changed this week" lists commits touching AGENTS.md, agents/, skills/.
 - New skill `base-connect`: how a new AI tool connects itself to the base.
+- A tool that reuses another tool's MCP config (Grok or Devin importing Claude's) reports that tool's id in `whoami`.
 
 ## v1.8.8 - 2026-12-06
 

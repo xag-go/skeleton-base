@@ -435,7 +435,8 @@ def rule_files_lines(base, now):
     """Lines for 'Rule files changed this week': commits of the last 7 days touching AGENTS.md, agents/, skills/.
     None when the base is not a git repo or git is missing (the section is then left out)."""
     try:
-        g = lambda *a: subprocess.run(["git", "-C", str(base), *a], capture_output=True, text=True, timeout=20)
+        g = lambda *a: subprocess.run(["git", "-C", str(base), *a], capture_output=True, encoding="utf-8",
+                                      errors="replace", timeout=20)
         if g("rev-parse", "--is-inside-work-tree").returncode != 0:
             return None
         since = f"{now - dt.timedelta(days=7):%Y-%m-%d %H:%M}"
@@ -463,7 +464,9 @@ def stale_days_of(base):
         v = (json.loads(read(pathlib.Path(base) / ".brain/layout.json") or "{}") or {}).get("stale_days")
     except (ValueError, AttributeError):
         return 180
-    return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 180
+    if isinstance(v, int) and not isinstance(v, bool):
+        return min(max(v, 1), 36500)          # 1.8.9 review fix 12: 1 day .. 100 years
+    return 180
 
 
 def body_of(text):
@@ -481,7 +484,10 @@ def tidy_candidates(root, now=None):
     root = pathlib.Path(root)
     now = now or dt.datetime.now()
     day = now.date() if isinstance(now, dt.datetime) else now
-    cutoff = (day - dt.timedelta(days=stale_days_of(root))).isoformat()
+    try:
+        cutoff = (day - dt.timedelta(days=stale_days_of(root))).isoformat()
+    except (OverflowError, ValueError):
+        cutoff = "0001-01-01"
     names, texts = {}, {}
     for p in wiki_pages(root):
         names[p.stem] = p
@@ -492,7 +498,7 @@ def tidy_candidates(root, now=None):
         return r in GENERATED_PAGES or (p.parent == root / "wiki" and p.name in SPECIAL) or r.startswith("wiki/weekly/")
 
     def active(fm):
-        return (fm.get("status") or "active") == "active"
+        return (fm_scalar(fm, "status") or "active") == "active"
 
     rows, _ = dup_pairs(root, texts)
     g1 = [f"- [[{pathlib.Path(a).stem}]] and [[{pathlib.Path(b).stem}]] share {n} sentences: "
@@ -513,17 +519,22 @@ def tidy_candidates(root, now=None):
             target = names.get(l.strip().split("/")[-1].removesuffix(".md"))
             if target is None or target == p:
                 continue
-            tfm = frontmatter(texts[target]) or {}
-            new = successor_of(tfm)
-            if tfm.get("status") == "superseded" and new in names and new != p.stem:
-                g3.append(f"- [[{p.stem}]] links [[{target.stem}]], replaced by [[{new}]]: point the link to [[{new}]] "
-                          "if it means the current fact")
+            if fm_scalar(frontmatter(texts[target]) or {}, "status") != "superseded":
+                continue
+            # 1.8.9 review fix 11: only the CURRENT end of the chain is proposed; a loop, a missing page or an
+            # archived end gives no line
+            end = chain_end(target.stem, names, texts)
+            efm = frontmatter(texts[names[end]]) or {}
+            if end == p.stem or fm_scalar(efm, "status") in ("superseded", "archived") or end not in names:
+                continue
+            g3.append(f"- [[{p.stem}]] links [[{target.stem}]], replaced by [[{end}]]: point the link to [[{end}]] "
+                      "if it means the current fact")
     g3 = g3[:TIDY_CAPS[2]]
     g4 = []
     for p, t in texts.items():
         fm = frontmatter(t) or {}
-        vu = str(fm.get("valid_until") or "")
-        if not skip(p) and DATE.match(vu) and vu < day.isoformat() and active(fm):
+        vu = fm_scalar(fm, "valid_until")
+        if not skip(p) and DATE.match(vu) and real_date(vu) and vu < day.isoformat() and active(fm):
             g4.append((vu, p.stem))
     g4 = [f"- [[{stem}]] valid_until {vu} has passed" for vu, stem in sorted(g4)[:TIDY_CAPS[3]]]
     return g1 + g2 + g3 + g4 or ["- nothing to tidy"]
@@ -1635,16 +1646,34 @@ def duplicate_facts(root, texts):
     return out
 
 
+def fm_scalar(fm, key):
+    """1.8.9 review fix 7: a frontmatter scalar without one pair of outer quotes ("..." or '...') and without the
+    spaces around it. frontmatter() itself is unchanged."""
+    v = str((fm or {}).get(key) or "").strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+        v = v[1:-1].strip()
+    return v
+
+
+def real_date(v):
+    """True when v is a calendar date (YYYY-MM-DD that exists), e.g. not 2026-02-31."""
+    try:
+        dt.date.fromisoformat(v)
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
 def successor_of(fm):
     """The page named by `superseded_by:` (`[[page]]` or a plain name), or ''."""
-    v = ((fm or {}).get("superseded_by") or "").strip()
+    v = fm_scalar(fm, "superseded_by")
     m = LINK.search(v)
     v = m.group(1).strip() if m else v
     return v.split("/")[-1].removesuffix(".md")
 
 
 def summary_of(fm):
-    return ((fm or {}).get("summary") or "").strip()
+    return fm_scalar(fm, "summary")
 
 
 def chain_end(start, names, texts):
@@ -1654,14 +1683,14 @@ def chain_end(start, names, texts):
         seen.add(cur)
         fm = frontmatter(texts[names[cur]]) or {}
         nxt = successor_of(fm)
-        if fm.get("status") != "superseded" or not nxt or nxt not in names or nxt in seen:
+        if fm_scalar(fm, "status") != "superseded" or not nxt or nxt not in names or nxt in seen:
             return cur
         cur = nxt
 
 
 def page_checks(p, fm, root, names, texts, errs, warns):
     """1.8.9: status on any wiki page, superseded_by (a page that exists, and a current one), valid_until, summary."""
-    r, st = rel(p, root), fm.get("status")
+    r, st = rel(p, root), fm_scalar(fm, "status")
     if st and st not in PAGE_STATUS and not r.startswith(("wiki/projects/", "wiki/decisions/")):
         warns.append(f"{r}: bad status '{st}' (use {' | '.join(PAGE_STATUS)})")
     sup = successor_of(fm)
@@ -1670,16 +1699,18 @@ def page_checks(p, fm, root, names, texts, errs, warns):
     if sup:
         if sup not in names:
             errs.append(f"{r}: superseded_by [[{sup}]] is not a page")
-        elif (frontmatter(texts[names[sup]]) or {}).get("status") == "superseded":
+        elif fm_scalar(frontmatter(texts[names[sup]]) or {}, "status") in ("superseded", "archived"):
             end = chain_end(sup, names, texts)
-            if (frontmatter(texts[names[end]]) or {}).get("status") == "superseded":
+            if fm_scalar(frontmatter(texts[names[end]]) or {}, "status") in ("superseded", "archived"):
                 warns.append(f"{r}: superseded_by [[{sup}]] is itself superseded and the chain has no current page")
             else:
                 warns.append(f"{r}: superseded_by [[{sup}]] is itself superseded: the current page is [[{end}]]")
-    vu = fm.get("valid_until") or ""
+    vu = fm_scalar(fm, "valid_until")
     if vu:
         if not DATE.match(vu):
             errs.append(f"{r}: 'valid_until' is not YYYY-MM-DD")
+        elif not real_date(vu):
+            errs.append(f"{r}: valid_until is not a real date ({vu}): fix the date")
         elif vu < today() and (st or "active") == "active":
             warns.append(f"{r}: valid_until {vu} has passed: update the fact or set status: superseded")
     sm = summary_of(fm)
@@ -1687,12 +1718,16 @@ def page_checks(p, fm, root, names, texts, errs, warns):
         warns.append(f"{r}: summary is {len(sm)} characters (over 200): shorten it")
 
 
+NO_SUMMARY_PAGES = ("wiki/secrets.md", "wiki/unsorted.md")   # written by the program (secrets, file)
+
+
 def summary_missing(root):
     """Wiki pages with no `summary:`; not the index, the log, the generated pages or wiki/weekly/."""
     out = []
     for p in wiki_pages(root):
         r = rel(p, root)
-        if (p.parent == root / "wiki" and p.name in SPECIAL) or r in GENERATED_PAGES or r.startswith("wiki/weekly/"):
+        if (p.parent == root / "wiki" and p.name in SPECIAL) or r in GENERATED_PAGES or r in NO_SUMMARY_PAGES \
+                or r.startswith("wiki/weekly/"):
             continue
         if not summary_of(frontmatter(p.read_text(encoding="utf-8")) or {}):
             out.append(r)
@@ -1755,8 +1790,11 @@ def lint(root):
             f = root / src
             if not f.is_file():
                 errs.append(f"{rel(p, root)}: quote cites missing {src}")
-            elif " ".join(q.split()) not in src_cache.setdefault(src, " ".join(f.read_text(errors="replace").split())):
-                errs.append(f"{rel(p, root)}: QUOTE NOT IN SOURCE -> \"{q[:50]}\" ({src})")
+            else:
+                if src not in src_cache:              # read the source on a cache miss only
+                    src_cache[src] = " ".join(f.read_text(errors="replace").split())
+                if " ".join(q.split()) not in src_cache[src]:
+                    errs.append(f"{rel(p, root)}: QUOTE NOT IN SOURCE -> \"{q[:50]}\" ({src})")
         if TODO_MARK.search(t):
             errs.append(f"{rel(p, root)}: unresolved TODO")
         if (p.stem != p.stem.lower() or " " in p.stem or "_" in p.stem) and \
@@ -1786,9 +1824,9 @@ def lint(root):
         for l in dict.fromkeys(x.strip() for x in LINK.findall(hot_text)):      # 1.8.9: hot.md must not point at old pages
             stem = l.split("/")[-1].removesuffix(".md")
             hf = (frontmatter(texts[names[stem]]) or {}) if stem in names else {}
-            if hf.get("status") in ("superseded", "archived"):
+            if fm_scalar(hf, "status") in ("superseded", "archived"):
                 sup = successor_of(hf)
-                tail = f"(superseded by [[{sup}]])" if sup else f"(status {hf['status']})"
+                tail = f"(superseded by [[{sup}]])" if sup else f"(status {fm_scalar(hf, 'status')})"
                 warns.append(f"hot.md links an old page [[{stem}]] {tail}")
     else:
         errs.append("hot.md: missing")
@@ -5029,6 +5067,21 @@ def _jexpected(data, e):
     return data
 
 
+def jsonc_migrate(text, path, e, node):
+    """Our own pre-1.8.9 entry (the old value) is replaced in place by the new value; anything else is left alone."""
+    new = text[:node["s"]] + json.dumps(e["value"], ensure_ascii=False) + text[node["e"]:]
+    try:
+        cur = jsonc_load(new)["v"]
+        for k in path:
+            cur = cur[k]
+        ok = cur[e["key"]] == e["value"]
+    except (JsoncError, KeyError, TypeError):
+        ok = False
+    if not ok:
+        return None, None, "could not be merged safely: add it by hand"
+    return new, {"insert": None, "made": None}, None
+
+
 def jsonc_apply(text, e):
     """e: {"op": "add", "path": [...], "value": v, "same": "eq"|"path"} adds v to the list at path;
     {"op": "set", "path": [...], "key": k, "value": v} sets path.k = v when k is not there yet.
@@ -5069,6 +5122,8 @@ def jsonc_apply(text, e):
             if kid is not None:
                 if kid[2]["v"] == e["value"]:
                     return None, None, None
+                if e.get("old") is not None and kid[2]["v"] == e["old"]:      # 1.8.9 review fix 6
+                    return jsonc_migrate(text, path, e, kid[2])
                 return None, None, f"has its own {'.'.join(path + [e['key']])} entry: left alone"
             piece = json.dumps(e["key"], ensure_ascii=False) + ": " + json.dumps(e["value"], ensure_ascii=False)
     new, ins = _jinsert(text, node, piece)
@@ -5235,20 +5290,35 @@ def toml_list_undo(text, e):
     return new if not any(_same(e.get("same", "path"))(x, e["value"]) for x in cur) else None
 
 
-def toml_table_add(text, table, items):
-    """(new, {"insert"}, note): a new [table] with items appended at the end, checked by parsing."""
+def toml_table_add(text, table, items, old=None):
+    """(new, {"insert"}, note): a new [table] with items appended at the end, checked by parsing.
+    1.8.9 review fix 6: a table that holds exactly `old` (what a pre-1.8.9 connect wrote) is rewritten to `items`."""
     import tomllib
     try:
-        old = tomllib.loads(text)
+        old_doc = tomllib.loads(text)
     except tomllib.TOMLDecodeError:
         return None, None, "is not valid TOML: add it by hand"
-    have = _toml_get(old, table)
+    have = _toml_get(old_doc, table)
     if have is not None:
-        return (None, None, None) if have == items else (None, None, f"has its own [{table}]: left alone")
+        if have == items:
+            return None, None, None
+        if old is not None and have == old:
+            m = _toml_header(table).search(text)
+            nxt = re.compile(r"(?m)^[ \t]*\[").search(text, m.end()) if m else None
+            if m is None:
+                return None, None, "could not be merged safely: add it by hand"
+            body = "".join(f"{k} = {json.dumps(v, ensure_ascii=False)}\n" for k, v in items.items())
+            new = text[:m.end()] + "\n" + body + ("\n" if nxt else "") + (text[nxt.start():] if nxt else "")
+            try:
+                ok = _toml_get(tomllib.loads(new), table) == items
+            except tomllib.TOMLDecodeError:
+                ok = False
+            return (new, {"insert": None}, None) if ok else (None, None, "could not be merged safely: add it by hand")
+        return (None, None, f"has its own [{table}]: left alone")
     body = "".join(f"{k} = {json.dumps(v, ensure_ascii=False)}\n" for k, v in items.items())
     ins = ("" if not text else "\n" if text.endswith("\n") else "\n\n") + f"[{table}]\n{body}"
     new = text + ins
-    want = json.loads(json.dumps(old))
+    want = json.loads(json.dumps(old_doc))
     d = want
     for p in table.split("."):
         d = d.setdefault(p, {})
@@ -5403,7 +5473,7 @@ def edit_apply(text, e):
     if f == "toml-list":
         return toml_list_add(text or "", e["table"], e["key"], e["value"], e.get("same", "path"))
     if f == "toml-table":
-        return toml_table_add(text or "", e["table"], e["items"])
+        return toml_table_add(text or "", e["table"], e["items"], e.get("old"))
     if f == "yaml":
         return yaml_apply(text, e["key"], e["line"])
     raise ValueError(f)
@@ -5703,6 +5773,23 @@ def tool_installed(home, t, mine=(), roots=None):
             return True
     d = t["dir"] if "dir" in t else t["key"]
     return any(which(b) for b in t.get("bins", ())) and (d is None or (home / tool_path(d, home, roots)).is_dir())
+
+
+def _host_id(key):
+    """1.8.9 review fix 4: the --tool id of every host `connect` knows: TOOL_IDS first, else the last part of the
+    host's key, without a leading dot, in lower case (.config/amp -> amp)."""
+    return next((i for i, k in TOOL_IDS.items() if k == key), None) or key.split("/")[-1].lstrip(".").lower()
+
+
+def mcp_old_form(value, tid):
+    """The value a pre-1.8.9 connect wrote for this host: the same value without the trailing `--tool <id>`."""
+    if isinstance(value, dict):
+        return {k: mcp_old_form(v, tid) for k, v in value.items()}
+    if isinstance(value, list):
+        if tid and value[-2:] == ["--tool", tid]:
+            return value[:-2]
+        return [mcp_old_form(v, tid) for v in value]
+    return value
 
 
 def mcp_args(base, tool=None):
@@ -6139,7 +6226,7 @@ class Connector:
     # -- each tool's own settings: folder access, MCP server, extra read lists
     def tool_edits(self, key, mcp, found):
         h, b, out = self.home, str(self.base), []
-        tid = next((i for i, k in TOOL_IDS.items() if k == key), None)
+        tid = _host_id(key)
         srv = {"command": "python3", "args": mcp_args(self.base, tid)}
 
         def add(r, kind, **e):
@@ -6151,15 +6238,17 @@ class Connector:
         h = _H()
 
         def mcp_set(r, path, value):
-            if mcp:
-                add(r, "mcp", fmt="jsonc", op="set", path=path, key=MCP_NAME, value=value)
+            if mcp:      # old: what a pre-1.8.9 connect wrote, so a re-connect migrates it (review fix 6)
+                add(r, "mcp", fmt="jsonc", op="set", path=path, key=MCP_NAME, value=value,
+                    old=mcp_old_form(value, tid))
         if key == ".claude":
             mcp_set(".claude.json", ["mcpServers"], {"type": "stdio", **srv, "env": {}})
         elif key == ".codex":
             add(".codex/config.toml", "access", fmt="toml-list", table="sandbox_workspace_write",
                 key="writable_roots", value=b, same="path", guard="codex")
             if mcp:
-                add(".codex/config.toml", "mcp", fmt="toml-table", table=f"mcp_servers.{MCP_NAME}", items=srv)
+                add(".codex/config.toml", "mcp", fmt="toml-table", table=f"mcp_servers.{MCP_NAME}", items=srv,
+                    old=mcp_old_form(srv, tid))
         elif key in (".gemini", ".qwen"):
             r = key + "/settings.json"
             add(r, "access", fmt="jsonc", op="add", path=["context", "includeDirectories"], value=b, same="path")
@@ -6182,7 +6271,8 @@ class Connector:
                 add(".grok/sandbox.toml", "access", fmt="toml-list", table=f"profiles.{prof}", key="read_write",
                     value=b, same="path")
             if mcp and not self.grok_reads_claude(found):
-                add(".grok/config.toml", "mcp", fmt="toml-table", table=f"mcp_servers.{MCP_NAME}", items=srv)
+                add(".grok/config.toml", "mcp", fmt="toml-table", table=f"mcp_servers.{MCP_NAME}", items=srv,
+                    old=mcp_old_form(srv, tid))
         elif key == ".copilot":
             mcp_set(".copilot/mcp-config.json", ["mcpServers"], {"type": "local", **srv, "tools": ["*"]})
         elif key == ".hermes":
@@ -8669,7 +8759,8 @@ class McpServer:
             return f"no hits for {q!r} in {n} files"
         lines = []
         for p, s in rows:
-            sm = summary_of(frontmatter(read(self.base / p) or "") or {})
+            fp = self.base / p
+            sm = summary_of(frontmatter(fp.read_text(encoding="utf-8", errors="replace")) if fp.is_file() else None)
             lines.append(f"{p}: {s}" + (f" | summary: {sm}" if sm else ""))
         return "\n".join(lines) + f"\n({len(rows)} hit(s) in {n} files)"
 
@@ -8727,6 +8818,12 @@ class McpServer:
         if self.read_only:
             raise ToolError("this server is read-only")
         title, text, src = a.get("title"), a.get("text"), a.get("source") or self.client
+        for v in (title, text, src):                  # 1.8.9 review fix 3: an unpaired surrogate is not text
+            if isinstance(v, str):
+                try:
+                    v.encode("utf-8")
+                except UnicodeEncodeError:
+                    raise ToolError("text must be valid UTF-8 (no unpaired surrogates)")
         if not isinstance(title, str) or not title.strip() or len(title) > 200:
             raise ToolError("title is required (200 characters at most)")
         if not isinstance(text, str) or not text.strip():
@@ -8741,6 +8838,9 @@ class McpServer:
         title = " ".join(title.split())
         body = f"# {title}\n\n{text.rstrip()}\n"
         h = sha(body)
+        for part in ("raw", "raw/inbox", "raw/inbox/mcp"):   # 1.8.9 review fix 1: never write through a link
+            if (self.base / part).is_symlink():
+                raise ToolError(f"{part} is a symbolic link: save_note does not write through it")
         d = self.base / "raw" / "inbox" / "mcp"
         old = sorted(d.glob(f"*-{h[:8]}.md")) if d.is_dir() else []
         if old:
@@ -8838,8 +8938,9 @@ def mcp_main(base, opts):
         print(f"mcp: {base} is not a base", file=sys.stderr)
         return 1
     tid = opts.get("--tool", "unknown")
-    if tid != "unknown" and tid not in TOOL_IDS:
-        print(f"mcp: unknown --tool {tid}; use one of {', '.join(sorted(TOOL_IDS))}, or leave it out", file=sys.stderr)
+    ids = {_host_id(k) for k in TOOLS}
+    if tid != "unknown" and tid not in ids:
+        print(f"mcp: unknown --tool {tid}; use one of {', '.join(sorted(ids))}, or leave it out", file=sys.stderr)
         return 1
     try:
         kb = int(opts.get("--max-note-kb", 64))
@@ -14075,19 +14176,20 @@ def wiki_write_gate(base, f, tool, ti):
     a new top-level wiki folder; else None. Edit calls and existing files are allowed."""
     if tool != "Write" or f.suffix != ".md" or os.path.lexists(f):
         return None
+    content = ti.get("content")
+    if not isinstance(content, str):             # 1.8.9 review fix 10: no text to judge: no decision
+        return None
     wiki = base / "wiki"
     parts = f.relative_to(wiki).parts
-    content = ti.get("content") if isinstance(ti.get("content"), str) else ""
     problems = []
-    m = re.match(r"---\r?\n(.*?)\r?\n---(?:\r?\n|$)", content, re.S)
-    if not m:
+    fm = frontmatter(content.replace("\r\n", "\n"))      # 1.8.9 review fix 9: the same parser as lint
+    if fm is None:
         problems.append("it has no frontmatter block: start the file with a line ---, then title, sources, "
                         "updated (YYYY-MM-DD), scope (private or workspaces), then a line ---")
     else:
-        keys = {l.split(":", 1)[0].strip() for l in m.group(1).splitlines() if ":" in l}
-        missing = [k for k in WIKI_FM_KEYS if k not in keys]
+        missing = [k for k in WIKI_FM_KEYS if not fm.get(k)]
         if missing:
-            problems.append("its frontmatter lacks " + ", ".join(missing))
+            problems.append("its frontmatter lacks a value for " + ", ".join(missing))
     if len(parts) >= 2 and parts[0] not in WIKI_CONTENT_FOLDERS and not (wiki / parts[0]).is_dir():
         problems.append(f"wiki/{parts[0]}/ is a new top-level wiki folder: a new wiki folder needs the owner's OK "
                         "and the map page update; put the page in an existing folder or ask the owner first")
