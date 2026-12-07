@@ -13082,7 +13082,7 @@ def doctor(base, strict=False):
             rows.append(("WARN", f"{name}: {var} points to {home_rel(d, home)} but {home_rel(default, home)} exists "
                                  "too (split brain: a launcher without the variable made or kept it)"))
     if connect_rec(base).get("mcp"):                   # 1.8.11: a Hermes profile missing our MCP entry is visible
-        for name, pdir in hermes_profiles(pathlib.Path(home) / ".hermes/profiles"):
+        for name, pdir in hermes_profiles(pathlib.Path(home) / tool_path(".hermes/profiles", home)):   # its own dir (HERMES_HOME)
             cfg = pdir / "config.yaml"
             lines = (read(cfg) or "").split("\n")
             if not any(lines[j].strip().startswith(f"{MCP_NAME}:") for j in yaml_children(lines, "mcp_servers")):
