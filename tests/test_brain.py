@@ -9401,3 +9401,23 @@ class GeneratedPageSizeTests(Base):
         self.assertNotIn("sessions.md: 40 KB", r.stdout + r.stderr)
         self.assertNotIn("split it", r.stdout + r.stderr)
         self.assertNotIn("have no summary", r.stdout + r.stderr)
+
+
+class YamlBlockScopeTests(unittest.TestCase):
+    """1.8.10 review: only children of `mcp_servers:` count (a prompt text or another block is never touched)."""
+    NEW = 'skeleton-base: {"command": "python3", "args": ["/b/tools/brain.py", "mcp", "--base", "/b", "--tool", "hermes"]}'
+    OLD = 'skeleton-base: {"command": "python3", "args": ["/b/tools/brain.py", "mcp", "--base", "/b"]}'
+
+    def test_entry_in_another_block_is_left_and_first_connect_works(self):
+        text = "other:\n  skeleton-base: {}\nprompt: |\n  " + self.OLD + "\nmcp_servers:\n  x: {}\n"
+        new, undo, note = B.yaml_apply(text, "mcp_servers", self.NEW)
+        self.assertIsNone(note)
+        self.assertIn("  " + self.OLD, new)                     # the prompt text is unchanged
+        self.assertIn("other:\n  skeleton-base: {}", new)
+        self.assertIn("  " + self.NEW, new.split("mcp_servers:")[1])
+
+    def test_quoted_same_name_is_refused(self):
+        text = 'mcp_servers:\n  "skeleton-base": {command: custom}\n'
+        new, undo, note = B.yaml_apply(text, "mcp_servers", self.NEW)
+        self.assertIsNone(new)
+        self.assertIn("by hand", note)

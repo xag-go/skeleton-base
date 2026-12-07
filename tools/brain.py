@@ -5453,20 +5453,28 @@ def yaml_apply(text, key, line):
     if any(re.match(r"^(---|\.\.\.)\s*$", l) for l in lines[1:]):
         return None, None, "holds several YAML documents: add it by hand"
     prev = re.sub(r', "--tool", "[^"]*"', "", line)          # 1.8.10: the entry an older release wrote
-    olds = [j for j, l in enumerate(lines) if prev != line and l.strip() == prev.strip()]
-    if any(l.strip() == line.strip() for l in lines):
+    top0 = [i for i, l in enumerate(lines) if re.match(YAML_TOP.format(re.escape(key)), l)]
+    block = []                                                    # child lines of `key:` only (not a prompt text elsewhere)
+    if len(top0) == 1:
+        for j in range(top0[0] + 1, len(lines)):
+            if lines[j].strip() and not lines[j].startswith((" ", "#")):
+                break
+            block.append(j)
+    if any(lines[j].strip() == line.strip() for j in block) or (not top0 and any(l.strip() == line.strip() for l in lines)):
+        olds = [j for j in block if prev != line and lines[j].strip() == prev.strip()]
         if not olds:
             return None, None, None
         old = lines[olds[0]]                                      # both there (1.8.9 added a second line): drop the old
         del lines[olds[0]]
         return "\n".join(lines), {"insert": "", "replaced": old}, None
+    olds = [j for j in block if prev != line and lines[j].strip() == prev.strip()]
     if olds:                                                      # the old generated entry: replace it in place
         old = lines[olds[0]]
         lines[olds[0]] = old[:len(old) - len(old.lstrip())] + line.strip()
         return "\n".join(lines), {"insert": "", "replaced": old}, None
     name = re.match(r"([\w.-]+):\s*\{", line.strip())
-    if name and any(re.match(rf"\s+{re.escape(name.group(1))}:", l) for l in lines):
-        return None, None, f"already has `{name.group(1)}:` with other settings: fix it by hand"   # 1.8.10
+    if name and any(re.match(rf"""\s+["']?{re.escape(name.group(1))}["']?\s*:""", lines[j]) for j in block):
+        return None, None, f"already has `{name.group(1)}:` with other settings: fix it by hand"
     tops = [i for i, l in enumerate(lines) if re.match(YAML_TOP.format(re.escape(key)), l)]
     if len(tops) > 1:
         return None, None, f"has `{key}:` twice: add it by hand"
