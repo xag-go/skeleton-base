@@ -496,7 +496,7 @@ def tidy_candidates(root, now=None):
 
     rows, _ = dup_pairs(root, texts)
     g1 = [f"- [[{pathlib.Path(a).stem}]] and [[{pathlib.Path(b).stem}]] share {n} sentences: "
-          "merge into one page and link the other" for a, b, n, _s in rows[:TIDY_CAPS[0]]]
+          "keep them on one page and link it from the other (merge the pages only if they hold the same topic)" for a, b, n, _s in rows[:TIDY_CAPS[0]]]
     g2 = []
     for p, t in texts.items():
         fm = frontmatter(t) or {}

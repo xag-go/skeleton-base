@@ -8877,8 +8877,8 @@ class TidyCandidatesTests(Base):
         s = "The owner ships the sample app every single Friday after lunch today."
         self.page(root, "projects/alpha.md", body=s + "\n\nOther text here.")
         self.page(root, "projects/beta.md", body=s + "\n\nMore text.")
-        self.assertIn("- [[alpha]] and [[beta]] share 1 sentences: merge into one page and link the other",
-                      self.cands(root))
+        self.assertTrue(any(l.startswith("- [[alpha]] and [[beta]] share 1 sentences: keep them on one page and link it "
+                                         "from the other") for l in self.cands(root)))
 
     def test_old_pages_oldest_first_skip_archived_and_fresh(self):
         root = self.tmp / "r3"
