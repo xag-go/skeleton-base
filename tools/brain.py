@@ -440,16 +440,22 @@ def rule_files_lines(base, now):
         if g("rev-parse", "--is-inside-work-tree").returncode != 0:
             return None
         since = f"{now - dt.timedelta(days=7):%Y-%m-%d %H:%M}"
-        r = g("log", f"--since={since}", "--date=short", "--format=%x1e%h%x09%ad%x09%an%x09%s", "--name-only",
+        r = g("log", "-z", f"--since={since}", "--date=short", "--format=%x00%h%x09%ad%x09%an%x09%s", "--name-only",
               "--", *RULE_PATHS)
     except (OSError, subprocess.SubprocessError):
         return None
     if r.returncode != 0:
         return None
+    # 1.8.10 fix 10: -z output. A commit header is the token right before a token that starts with a newline
+    # (the first file of that commit); the other tokens are file names. A subject cannot hold a NUL.
+    toks = r.stdout.split("\0")
+    heads = [i for i in range(len(toks) - 1) if toks[i + 1].startswith("\n")]
     lines = []
-    for chunk in [c for c in r.stdout.split("\x1e") if c.strip()][:20]:
-        head, *files = [l for l in chunk.splitlines() if l.strip()]
-        sha, date, author, subject = (head.split("\t") + ["", "", "", ""])[:4]
+    for n, i in enumerate(heads[:20]):
+        end = heads[n + 1] if n + 1 < len(heads) else len(toks)
+        files = [toks[i + 1].lstrip("\n")] + toks[i + 2:end]
+        files = [f for f in files if f]
+        sha, date, author, subject = (toks[i].split("\t", 3) + ["", "", "", ""])[:4]
         more = f" +{len(files) - 5} more" if len(files) > 5 else ""
         lines.append(f"- {sha} {date} {author}: {subject} ({', '.join(files[:5]) or '-'}{more})")
     return lines or ["- none"]
@@ -1664,11 +1670,17 @@ def real_date(v):
         return False
 
 
+SUP_PLAIN = re.compile(r"[\w./-]+")
+
+
 def successor_of(fm):
-    """The page named by `superseded_by:` (`[[page]]` or a plain name), or ''."""
+    """The page named by `superseded_by:`: exactly one `[[page]]` or one plain name; '' for anything else (1.8.10 fix 8)."""
     v = fm_scalar(fm, "superseded_by")
-    m = LINK.search(v)
-    v = m.group(1).strip() if m else v
+    m = LINK.fullmatch(v)
+    if m:
+        v = m.group(1).strip()
+    elif not SUP_PLAIN.fullmatch(v):
+        return ""
     return v.split("/")[-1].removesuffix(".md")
 
 
@@ -1694,7 +1706,9 @@ def page_checks(p, fm, root, names, texts, errs, warns):
     if st and st not in PAGE_STATUS and not r.startswith(("wiki/projects/", "wiki/decisions/")):
         warns.append(f"{r}: bad status '{st}' (use {' | '.join(PAGE_STATUS)})")
     sup = successor_of(fm)
-    if st == "superseded" and not sup:
+    if fm_scalar(fm, "superseded_by") and not sup:
+        errs.append(f"{r}: superseded_by must name one page (one [[page]] or one plain page name)")
+    if st == "superseded" and not fm_scalar(fm, "superseded_by"):
         warns.append(f"{r}: superseded page names no successor (add superseded_by: [[new-page]])")
     if sup:
         if sup not in names:
@@ -1721,15 +1735,22 @@ def page_checks(p, fm, root, names, texts, errs, warns):
 NO_SUMMARY_PAGES = ("wiki/secrets.md", "wiki/unsorted.md")   # written by the program (secrets, file)
 
 
-def summary_missing(root):
-    """Wiki pages with no `summary:`; not the index, the log, the generated pages or wiki/weekly/."""
+def summary_missing(root, texts=None):
+    """Wiki pages with no `summary:`; not the index, the log, the generated pages or wiki/weekly/.
+    texts: the pages lint already loaded (1.8.10 fix 9: no second read)."""
     out = []
     for p in wiki_pages(root):
         r = rel(p, root)
         if (p.parent == root / "wiki" and p.name in SPECIAL) or r in GENERATED_PAGES or r in NO_SUMMARY_PAGES \
                 or r.startswith("wiki/weekly/"):
             continue
-        if not summary_of(frontmatter(p.read_text(encoding="utf-8")) or {}):
+        if texts is not None:
+            if p not in texts:               # not valid UTF-8: lint reported it already
+                continue
+            t = texts[p]
+        else:
+            t = p.read_text(encoding="utf-8")
+        if not summary_of(frontmatter(t) or {}):
             out.append(r)
     return out
 
@@ -1738,12 +1759,22 @@ def lint(root):
     errs, warns = [], []
     names, texts = {}, {}
     for p in wiki_pages(root):
+        try:
+            t = p.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            errs.append(f"{rel(p, root)}: not valid UTF-8")
+            continue
         if p.stem in names:
             errs.append(f"{rel(p, root)}: duplicate page name (also {rel(names[p.stem], root)})")
         names[p.stem] = p
-        texts[p] = p.read_text(encoding="utf-8")
+        texts[p] = t
     cards = board_cards(root)
-    card_texts = {c: c.read_text(encoding="utf-8") for c in cards}
+    card_texts = {}
+    for c in cards:
+        try:
+            card_texts[c] = c.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            errs.append(f"{rel(c, root)}: not valid UTF-8")
     link_targets = set(names) | {c.stem for c in cards} | {"hot"} | {f"agents/{r}" for r in roles(root)} | roles(root)
     inbound = {n: 0 for n in names}
     src_cache = {}
@@ -1766,9 +1797,10 @@ def lint(root):
                 errs.append(f"{rel(p, root)}: frontmatter lacks '{k}'")
         if fm.get("scope") and fm["scope"] not in SCOPES:
             errs.append(f"{rel(p, root)}: bad scope '{fm['scope']}' (use {' | '.join(SCOPES)})")
-        if fm.get("status") and fm["status"] not in PAGE_STATUS and \
+        st = fm_scalar(fm, "status")
+        if st and st not in PAGE_STATUS and \
                 rel(p, root).startswith(("wiki/projects/", "wiki/decisions/")):          # 1.7.4 dashboard property
-            errs.append(f"{rel(p, root)}: bad status '{fm['status']}' (use {' | '.join(PAGE_STATUS)})")
+            errs.append(f"{rel(p, root)}: bad status '{st}' (use {' | '.join(PAGE_STATUS)})")
         if fm.get("updated") and not DATE.match(fm["updated"]):
             errs.append(f"{rel(p, root)}: 'updated' is not YYYY-MM-DD")
 
@@ -1811,7 +1843,7 @@ def lint(root):
 
     for n, wp, empty in root_shadows(root):                # 1.7.7: an (empty) root note named like a wiki page
         errs.append(shadow_text(n, wp, empty))
-    miss = summary_missing(root)
+    miss = summary_missing(root, texts)
     if miss:
         one = len(miss) == 1
         warns.append(f"{len(miss)} page{'' if one else 's'} {'has' if one else 'have'} no summary: "
@@ -6401,11 +6433,13 @@ class Connector:
         if mcp:
             cmd = ["python3", *mcp_args(self.base, tid)]
             if v2 or (not v1 and self.opencode_major() >= 2):
-                add(r, "mcp", fmt="jsonc", op="set", path=["mcp", "servers"], key=MCP_NAME,
-                    value={"type": "local", "command": cmd})
+                val = {"type": "local", "command": cmd}
+                add(r, "mcp", fmt="jsonc", op="set", path=["mcp", "servers"], key=MCP_NAME, value=val,
+                    old=mcp_old_form(val, tid))            # 1.8.9 review fix 6: a pre-1.8.9 entry is migrated
             else:
-                add(r, "mcp", fmt="jsonc", op="set", path=["mcp"], key=MCP_NAME,
-                    value={"type": "local", "command": cmd, "enabled": True})
+                val = {"type": "local", "command": cmd, "enabled": True}
+                add(r, "mcp", fmt="jsonc", op="set", path=["mcp"], key=MCP_NAME, value=val,
+                    old=mcp_old_form(val, tid))            # 1.8.9 review fix 6: a pre-1.8.9 entry is migrated
 
     @staticmethod
     def edit_id(e):
@@ -8616,6 +8650,21 @@ Tools: recent, now, search, list_pages, read_page, save_note (not in read-only m
 """
 
 
+def has_surrogate(v):
+    """True when a decoded JSON value holds an unpaired surrogate (in a string, a key or a list/dict item)."""
+    if isinstance(v, str):
+        try:
+            v.encode("utf-8")
+        except UnicodeEncodeError:
+            return True
+        return False
+    if isinstance(v, dict):
+        return any(has_surrogate(k) or has_surrogate(x) for k, x in v.items())
+    if isinstance(v, list):
+        return any(has_surrogate(x) for x in v)
+    return False
+
+
 class McpError(Exception):
     def __init__(self, code, msg):
         super().__init__(msg)
@@ -8777,7 +8826,7 @@ class McpServer:
             r = rel(f, self.base)
             if not f.is_file() or (folder and not r.startswith(folder)):
                 continue
-            t = read(f) or ""
+            t = f.read_text(encoding="utf-8", errors="replace")     # 1.8.9 review fix 5: a bad byte never stops the server
             fm = frontmatter(t) or {}
             rows.append(f"{r} | {page_title(t, fm, f.stem)}" + (f" | {summary_of(fm)}" if summary_of(fm) else ""))
         more = f"\n... {len(rows) - lim} more (use folder)" if len(rows) > lim else ""
@@ -8834,7 +8883,7 @@ class McpServer:
             raise ToolError("source must be text")
         if self.saved >= self.max_notes:
             raise ToolError(f"{self.max_notes} notes saved in this session already: that is the limit")
-        src = re.sub(r"[^\w .@:/+-]", "", src)[:80] or "unknown"
+        src = re.sub(r"[^\w .@/+-]", "", src)[:80] or "unknown"     # 1.8.9 review fix 2: no ":" or "|" (fake tool: field)
         title = " ".join(title.split())
         body = f"# {title}\n\n{text.rstrip()}\n"
         h = sha(body)
@@ -8921,7 +8970,9 @@ class McpServer:
             except (UnicodeDecodeError, json.JSONDecodeError):
                 resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
             else:
-                if isinstance(msg, list):
+                if has_surrogate(msg):                   # 1.8.9 review fix 4: no lone surrogate reaches the tools or the output
+                    resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: unpaired surrogate"}}
+                elif isinstance(msg, list):
                     resp = [r for r in (self.handle(x) for x in msg) if r is not None] or None
                     if not msg:
                         resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
@@ -14182,12 +14233,15 @@ def wiki_write_gate(base, f, tool, ti):
     wiki = base / "wiki"
     parts = f.relative_to(wiki).parts
     problems = []
-    fm = frontmatter(content.replace("\r\n", "\n"))      # 1.8.9 review fix 9: the same parser as lint
+    norm = content.replace("\r\n", "\n")
+    end = norm.find("\n---", 4) if norm.startswith("---\n") else -1
+    closed = end >= 0 and re.match(r"---[ \t]*(\n|$)", norm[end + 1:]) is not None   # a full closing line ---
+    fm = frontmatter(norm) if closed else None           # 1.8.9 review fix 9: the same parser as lint
     if fm is None:
         problems.append("it has no frontmatter block: start the file with a line ---, then title, sources, "
                         "updated (YYYY-MM-DD), scope (private or workspaces), then a line ---")
     else:
-        missing = [k for k in WIKI_FM_KEYS if not fm.get(k)]
+        missing = [k for k in WIKI_FM_KEYS if not fm_scalar(fm, k)]       # title: "" is empty
         if missing:
             problems.append("its frontmatter lacks a value for " + ", ".join(missing))
     if len(parts) >= 2 and parts[0] not in WIKI_CONTENT_FOLDERS and not (wiki / parts[0]).is_dir():

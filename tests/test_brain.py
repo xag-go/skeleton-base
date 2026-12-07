@@ -9193,3 +9193,130 @@ class CodexFixes189Tests(Base):
         self.assertIn("wiki/projects/plain.md", miss)
         self.assertNotIn("wiki/unsorted.md", miss)
         self.assertNotIn("wiki/secrets.md", miss)
+
+
+class CodexFixes189Tests(ToolHome):
+    """1.8.9 Codex review round 2 (fixes A-I)."""
+
+    def session(self, *extra):
+        s = McpSession(self.base, *extra)
+        self.addCleanup(lambda: s.p.poll() is None and s.p.kill())
+        return s
+
+    def page(self, rel, fm, body="# P\n"):
+        self.write(self.base, rel, "---\n" + "".join(f"{k}: {v}\n" for k, v in fm.items()) + "---\n\n" + body)
+
+    # A. save_note source: no ":" and no "|" (a client cannot fake the server's tool: field)
+    def test_A_save_note_source_drops_colon_and_pipe(self):
+        s = self.session("--tool", "codex")
+        text, err = s.tool("save_note", title="Fake source", text="A note about a fact.", source="x: tool: codex | y")
+        self.assertFalse(err, text)
+        saved = self.base / text.split("saved: ", 1)[1].split(" (", 1)[0]
+        head = saved.read_text(encoding="utf-8").splitlines()[0]
+        self.assertIn("tool: codex | source: x tool codex  y | saved:", head)
+
+    # B. an unpaired surrogate anywhere in a message: a JSON-RPC error, id null, the server keeps serving
+    def test_B_surrogate_in_search_or_ping_keeps_server_alive(self):
+        s = self.session()
+        r = s.raw(b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","arguments":{"query":"\\ud800"}}}\n')
+        self.assertIsNone(r["id"])
+        self.assertEqual(r["error"]["code"], -32600, r)
+        r = s.raw(b'{"jsonrpc":"2.0","id":"\\ud800","method":"ping"}\n')
+        self.assertIsNone(r["id"])
+        self.assertIn("error", r)
+        self.assertIsNone(s.p.poll(), "the server is still running")
+        self.assertEqual(s.call("ping")["result"], {})
+        text, err = s.tool("search", query="zebra")
+        self.assertFalse(err, text)
+
+    # C. list_pages: a wiki file with an invalid UTF-8 byte does not stop the server
+    def test_C_list_pages_survives_invalid_utf8(self):
+        p = self.base / "wiki" / "people" / "ana.md"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"---\ntitle: Ana \xff\nupdated: 2026-12-07\nscope: private\nsources: [notes]\n---\n\n# Ana\n")
+        s = self.session()
+        text, err = s.tool("list_pages")
+        self.assertFalse(err, text)
+        self.assertIn("wiki/people/ana.md", text)
+        self.assertEqual(s.call("ping")["result"], {})
+
+    # D. OpenCode re-connect migrates the pre-1.8.9 generated entry (both config layouts)
+    def test_D_opencode_reconnect_migrates_old_generated_entry(self):
+        b = str(self.base)
+        old = ["python3", f"{b}/tools/brain.py", "mcp", "--base", b]
+        self.bins("opencode", out="opencode 2.0.1")
+        self.write(self.home, ".config/opencode/opencode.json",
+                   json.dumps({"mcp": {"servers": {"skeleton-base": {"type": "local", "command": old}}}}))
+        self.ok("connect", "--mcp")
+        cmd = self.j(".config/opencode/opencode.json")["mcp"]["servers"]["skeleton-base"]["command"]
+        self.assertEqual(cmd, [*old, "--tool", "opencode"])
+        self.ok("disconnect")
+        self.bins("opencode", out="opencode 1.19.5")
+        self.write(self.home, ".config/opencode/opencode.json",
+                   json.dumps({"mcp": {"skeleton-base": {"type": "local", "command": old, "enabled": True}}}))
+        self.ok("connect", "--mcp")
+        cmd = self.j(".config/opencode/opencode.json")["mcp"]["skeleton-base"]["command"]
+        self.assertEqual(cmd, [*old, "--tool", "opencode"])
+
+    # E. wiki write gate: a full closing --- line, and required values after unquoting
+    def test_E_wiki_gate_needs_full_closing_line_and_real_values(self):
+        f = self.base / "wiki" / "projects" / "new-page.md"
+        good = "---\ntitle: New\nupdated: 2026-12-07\nscope: private\nsources: [notes]\n---\n\n# New\n"
+        self.assertIsNone(B.wiki_write_gate(self.base, f, "Write", {"content": good}))
+        self.assertIsNotNone(B.wiki_write_gate(self.base, f, "Write",
+                                               {"content": good.replace("\n---\n\n", "\n---oops\n\n")}))
+        self.assertIsNotNone(B.wiki_write_gate(self.base, f, "Write", {"content": good.replace("title: New", 'title: ""')}))
+
+    # F. lint: the project/decision status uses the same scalar reading (status: "superseded" is valid)
+    def test_F_lint_accepts_quoted_superseded_status(self):
+        self.page("wiki/projects/new-one.md", {"title": "New", "sources": "[notes]", "updated": "2026-12-07",
+                                               "scope": "private", "status": "active", "summary": "New one."})
+        self.page("wiki/projects/old-one.md", {"title": "Old", "sources": "[notes]", "updated": "2026-12-07",
+                                               "scope": "private", "status": '"superseded"',
+                                               "superseded_by": "[[new-one]]", "summary": "Old one."})
+        errs = B.lint_errors(self.base)
+        self.assertFalse(any("bad status" in e for e in errs), errs)
+
+    # G. superseded_by: exactly one link or one plain name
+    def test_G_superseded_by_must_name_one_page(self):
+        for n in ("one", "two"):
+            self.page(f"wiki/projects/{n}.md", {"title": n, "sources": "[notes]", "updated": "2026-12-07",
+                                                "scope": "private", "status": "active", "summary": n})
+        self.page("wiki/projects/many.md", {"title": "M", "sources": "[notes]", "updated": "2026-12-07",
+                                            "scope": "private", "status": "superseded",
+                                            "superseded_by": '["[[one]]", "[[two]]"]', "summary": "M"})
+        errs = B.lint_errors(self.base)
+        self.assertTrue(any("superseded_by must name one page" in e for e in errs), errs)
+        self.assertEqual(B.successor_of({"superseded_by": '["[[one]]", "[[two]]"]'}), "")
+        self.assertEqual(B.successor_of({"superseded_by": "[[one]]"}), "one")
+        self.assertEqual(B.successor_of({"superseded_by": "one"}), "one")
+
+    # H. a page that is not valid UTF-8: one error, lint goes on with the other pages
+    def test_H_lint_survives_invalid_utf8_page(self):
+        bad = self.base / "wiki" / "people" / "bad.md"
+        bad.parent.mkdir(parents=True, exist_ok=True)
+        bad.write_bytes(b"---\ntitle: B \xff\n---\n# B\n")
+        self.page("wiki/projects/linker.md", {"title": "L", "sources": "[notes]", "updated": "2026-12-07",
+                                              "scope": "private", "status": "active", "summary": "L"},
+                  body="# L\n\nSee [[nothere]].\n")
+        errs = B.lint_errors(self.base)
+        self.assertTrue(any("wiki/people/bad.md: not valid UTF-8" in e for e in errs), errs)
+        self.assertTrue(any("[[nothere]]" in e for e in errs), errs)
+
+    # I. rule_files_lines: a commit subject with 0x1E is one row, its files stay with it
+    def test_I_rule_files_subject_with_record_separator_is_one_row(self):
+        import datetime as dt
+        g = ["git", "-C", str(self.base), "-c", "user.name=n", "-c", "user.email=n@example.invalid"]
+        subprocess.run([*g[:3], "init", "-q"], check=True)
+        self.write(self.base, "AGENTS.md", "one\n")
+        subprocess.run([*g, "add", "-A"], check=True)
+        subprocess.run([*g, "commit", "-q", "-m", "Fix\x1efake\tsub"], check=True)
+        self.write(self.base, "agents/x.md", "two\n")
+        subprocess.run([*g, "add", "-A"], check=True)
+        subprocess.run([*g, "commit", "-q", "-m", "second"], check=True)
+        lines = B.rule_files_lines(self.base, dt.datetime.now())
+        self.assertEqual(len(lines), 2, lines)
+        self.assertIn("second", lines[0])
+        self.assertIn("agents/x.md", lines[0])
+        self.assertIn("Fix\x1efake\tsub", lines[1])
+        self.assertIn("AGENTS.md", lines[1])
