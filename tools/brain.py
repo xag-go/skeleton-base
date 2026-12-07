@@ -5442,6 +5442,25 @@ def yaml_block_list(text, parent, key):
     return items
 
 
+def yaml_children(lines, key):
+    """Indexes of the direct child lines of the single top-level `key:` block (same indent as its first child)."""
+    tops = [i for i, l in enumerate(lines) if re.match(YAML_TOP.format(re.escape(key)), l)]
+    if len(tops) != 1:
+        return []
+    out, ind = [], None
+    for j in range(tops[0] + 1, len(lines)):
+        l = lines[j]
+        if not l.strip() or l.lstrip().startswith("#"):
+            continue
+        if not l.startswith(" "):
+            break
+        sp = len(l) - len(l.lstrip(" "))
+        ind = sp if ind is None else ind
+        if sp == ind:
+            out.append(j)
+    return out
+
+
 def yaml_apply(text, key, line):
     """Minimal-safe YAML edit: one line (`name: {flow map}` or `- item`) added as the first child of the
     top-level block `key:` (created at the end when missing). Refused (note) for anything else: a flow value
@@ -5454,13 +5473,8 @@ def yaml_apply(text, key, line):
         return None, None, "holds several YAML documents: add it by hand"
     prev = re.sub(r', "--tool", "[^"]*"', "", line)          # 1.8.10: the entry an older release wrote
     top0 = [i for i, l in enumerate(lines) if re.match(YAML_TOP.format(re.escape(key)), l)]
-    block = []                                                    # child lines of `key:` only (not a prompt text elsewhere)
-    if len(top0) == 1:
-        for j in range(top0[0] + 1, len(lines)):
-            if lines[j].strip() and not lines[j].startswith((" ", "#")):
-                break
-            block.append(j)
-    if any(lines[j].strip() == line.strip() for j in block) or (not top0 and any(l.strip() == line.strip() for l in lines)):
+    block = yaml_children(lines, key)                             # direct children of `key:` only (never a prompt text)
+    if any(lines[j].strip() == line.strip() for j in block):
         olds = [j for j in block if prev != line and lines[j].strip() == prev.strip()]
         if not olds:
             return None, None, None
@@ -5504,7 +5518,8 @@ def yaml_apply(text, key, line):
 def yaml_undo(text, e):
     if e.get("replaced"):                                         # 1.8.10: put the older entry back
         lines = text.split("\n")
-        for j, l in enumerate(lines):
+        for j in yaml_children(lines, e["key"]):
+            l = lines[j]
             if l.strip() == e["line"].strip():
                 lines[j] = e["replaced"]
                 return "\n".join(lines)

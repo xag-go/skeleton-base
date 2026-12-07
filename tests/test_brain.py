@@ -9421,3 +9421,16 @@ class YamlBlockScopeTests(unittest.TestCase):
         new, undo, note = B.yaml_apply(text, "mcp_servers", self.NEW)
         self.assertIsNone(new)
         self.assertIn("by hand", note)
+
+    def test_text_nested_under_another_server_is_not_an_entry(self):
+        text = "mcp_servers:\n  other:\n    prompt: |\n      " + self.OLD + "\n"
+        new, undo, note = B.yaml_apply(text, "mcp_servers", self.NEW)
+        self.assertIsNone(note)
+        self.assertIn("      " + self.OLD, new)                 # the nested prompt text is unchanged
+        self.assertIn("  " + self.NEW, new)
+
+    def test_no_block_and_entry_text_in_a_prompt_still_registers(self):
+        text = "prompt: |\n  " + self.NEW + "\n"
+        new, undo, note = B.yaml_apply(text, "mcp_servers", self.NEW)
+        self.assertIsNone(note)
+        self.assertIn("mcp_servers:\n  " + self.NEW, new)
