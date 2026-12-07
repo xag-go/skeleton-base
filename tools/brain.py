@@ -69,6 +69,10 @@ Your tools' own memories (default base: the base holding this brain.py; paths co
                                wiki/ changed, facts kept), put back and retried once on the mid model when a
                                check fails; --check only prints the triggers; --save records --harness/--model/
                                --tier as your choice; --harnesses lists the command used for each tool
+  consolidate [--root DIR]
+                               propose merges, archives and link fixes; changes nothing: pages that repeat
+                               each other, pages not updated for stale_days (layout.json, 180), links to a
+                               superseded page, expired valid_until (also a Tidy candidates part of weekly)
   review [--base DIR] [--days 7] [--max 3] [--harness NAME] [--model M] [--dry-run] [--quiet]
                                the weekly "dreaming" pass (timer: Sunday 04:20): recent pages (wiki/me, wiki/projects)
                                are compared with the owner's own words in the AI tools' transcripts; a fact they
@@ -301,6 +305,7 @@ GLOSSARY_TERMS = [
     ("file", "put collected lines on the right page, with no model call (`file`)."),
     ("watch", "the background loop: connect, collect, file, index, commit, daily checks (`watch`)."),
     ("tidy", "the rare model pass that merges filed lines into the page prose (`tidy`)."),
+    ("consolidate", "propose merges, archives and link fixes; changes nothing (`consolidate`)."),
     ("kit", "a set of rules and tools installed into the base from outside (Frugal-Bridge is one)."),
     ("slot", "a named place in .kits.json (now, user, decisions) that tells tools where a file lives."),
     ("lint", "the page checks: links, frontmatter, sizes, raw files not yet ingested (`lint`)."),
@@ -449,6 +454,81 @@ def rule_files_lines(base, now):
     return lines or ["- none"]
 
 
+TIDY_CAPS = (8, 10, 4, 3)   # 1.8.10: pairs, old pages, links to superseded pages, expired facts (25 lines at most)
+
+
+def stale_days_of(base):
+    """`stale_days` in .brain/layout.json: days without an update before a page is old (180 when missing or not a number)."""
+    try:
+        v = (json.loads(read(pathlib.Path(base) / ".brain/layout.json") or "{}") or {}).get("stale_days")
+    except (ValueError, AttributeError):
+        return 180
+    return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 180
+
+
+def body_of(text):
+    """The text after the frontmatter (the page prose, for links)."""
+    if text.startswith("---\n"):
+        end = text.find("\n---", 4)
+        return text[end + 4:] if end > 0 else text
+    return text
+
+
+def tidy_candidates(root, now=None):
+    """1.8.10 consolidate: PROPOSALS only, read-only. Pages that repeat each other, old pages (not updated for
+    stale_days), pages still linking a superseded page (not from wiki/decisions/), expired valid_until facts.
+    A person or agent merges, archives or fixes; nothing here changes a file."""
+    root = pathlib.Path(root)
+    now = now or dt.datetime.now()
+    day = now.date() if isinstance(now, dt.datetime) else now
+    cutoff = (day - dt.timedelta(days=stale_days_of(root))).isoformat()
+    names, texts = {}, {}
+    for p in wiki_pages(root):
+        names[p.stem] = p
+        texts[p] = p.read_text(encoding="utf-8", errors="replace")
+
+    def skip(p):
+        r = rel(p, root)
+        return r in GENERATED_PAGES or (p.parent == root / "wiki" and p.name in SPECIAL) or r.startswith("wiki/weekly/")
+
+    def active(fm):
+        return (fm.get("status") or "active") == "active"
+
+    rows, _ = dup_pairs(root, texts)
+    g1 = [f"- [[{pathlib.Path(a).stem}]] and [[{pathlib.Path(b).stem}]] share {n} sentences: "
+          "merge into one page and link the other" for a, b, n, _s in rows[:TIDY_CAPS[0]]]
+    g2 = []
+    for p, t in texts.items():
+        fm = frontmatter(t) or {}
+        upd = str(fm.get("updated") or "")
+        if not skip(p) and DATE.match(upd) and upd < cutoff and active(fm):
+            g2.append((upd, p.stem))
+    g2 = [f"- [[{stem}]] not updated since {upd}: check it, then update it or set status: archived"
+          for upd, stem in sorted(g2)[:TIDY_CAPS[1]]]
+    g3 = []
+    for p, t in sorted(texts.items(), key=lambda x: str(x[0])):
+        if skip(p) or rel(p, root).startswith("wiki/decisions/") or not active(frontmatter(t) or {}):
+            continue
+        for l in dict.fromkeys(LINK.findall(prose(body_of(t)))):
+            target = names.get(l.strip().split("/")[-1].removesuffix(".md"))
+            if target is None or target == p:
+                continue
+            tfm = frontmatter(texts[target]) or {}
+            new = successor_of(tfm)
+            if tfm.get("status") == "superseded" and new in names and new != p.stem:
+                g3.append(f"- [[{p.stem}]] links [[{target.stem}]], replaced by [[{new}]]: point the link to [[{new}]] "
+                          "if it means the current fact")
+    g3 = g3[:TIDY_CAPS[2]]
+    g4 = []
+    for p, t in texts.items():
+        fm = frontmatter(t) or {}
+        vu = str(fm.get("valid_until") or "")
+        if not skip(p) and DATE.match(vu) and vu < day.isoformat() and active(fm):
+            g4.append((vu, p.stem))
+    g4 = [f"- [[{stem}]] valid_until {vu} has passed" for vu, stem in sorted(g4)[:TIDY_CAPS[3]]]
+    return g1 + g2 + g3 + g4 or ["- nothing to tidy"]
+
+
 def weekly_main(base, now=None, notify=True):
     """wiki/weekly/YYYY-Www.md: done, changed, waiting for the owner, next. Plain text. Then the notify command of
     .brain/notify.json (if any) gets title and text on stdin (1.7.4)."""
@@ -480,6 +560,7 @@ def weekly_main(base, now=None, notify=True):
           (["", "## Rule files changed this week", ""] + rules if rules is not None else []) + \
           ["", "## Waiting for the owner", ""] + [f"- {w}" for w in waiting[:20]] + \
           ([] if waiting else ["- nothing: doctor has no errors or warnings"]) + \
+          ["", "## Tidy candidates", ""] + tidy_candidates(base, now) + \
           ["", "## Next", ""] + [f"- {n.strip()}" for n in nxt[:6]] + ([] if nxt else ["- see hot.md"]) + \
           ["", f"Sessions this week: {len(sess)}.", ""]
     text = "\n".join(out)
@@ -14375,6 +14456,11 @@ def main(argv):
         return done(root, args[0], args[1:]) if args else (print("usage: done RAW PAGE...") or 1)
     if cmd == "lint":
         return lint(root)
+    if cmd == "consolidate":
+        print("consolidate: proposals only, nothing changed")
+        for line in tidy_candidates(root):
+            print(line)
+        return 0
     if cmd == "weekly":
         print(weekly_main(root, notify="--no-notify" not in args)); return 0
     if cmd == "dashboard":

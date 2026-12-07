@@ -8849,3 +8849,103 @@ class ConnectSkillTests(Base):
         for s in ("connect --print", "AGENTS.md", "--tool", "raw/"):
             self.assertIn(s, t)
         self.assertIn("base-connect", (REPO / "skills/base-connect/SKILL.md").read_text())
+
+
+class TidyCandidatesTests(Base):
+    """1.8.10 step 3: consolidate and the weekly '## Tidy candidates' section only PROPOSE; nothing is changed."""
+
+    NOW = dt.datetime(2026, 12, 7, 8, 0)
+
+    def page(self, root, rel, fm="", body="", updated="2026-11-01"):
+        self.write(root, "wiki/" + rel, "---\ntitle: T\nsources: [notes]\nupdated: " + updated + "\nscope: private\n"
+                   + fm + "---\n\n" + body + "\n")
+
+    def cands(self, root):
+        return B.tidy_candidates(root, self.NOW)
+
+    def snap(self, base):
+        return {p.relative_to(base).as_posix(): p.read_bytes() for p in sorted((base / "wiki").rglob("*"))
+                if p.is_file() and "weekly" not in p.relative_to(base / "wiki").parts}
+
+    def test_nothing_to_tidy(self):
+        root = self.tmp / "r1"
+        self.page(root, "projects/a.md", body="Alpha is a small app.")
+        self.assertEqual(self.cands(root), ["- nothing to tidy"])
+
+    def test_repeated_sentences_name_both_pages(self):
+        root = self.tmp / "r2"
+        s = "The owner ships the sample app every single Friday after lunch today."
+        self.page(root, "projects/alpha.md", body=s + "\n\nOther text here.")
+        self.page(root, "projects/beta.md", body=s + "\n\nMore text.")
+        self.assertIn("- [[alpha]] and [[beta]] share 1 sentences: merge into one page and link the other",
+                      self.cands(root))
+
+    def test_old_pages_oldest_first_skip_archived_and_fresh(self):
+        root = self.tmp / "r3"
+        self.page(root, "projects/fresh.md", updated="2026-12-01", body="x")
+        self.page(root, "projects/recent.md", updated="2026-09-01", body="x")
+        self.page(root, "projects/second.md", updated="2025-06-01", body="x")
+        self.page(root, "projects/older.md", updated="2025-01-02", body="x")
+        self.page(root, "projects/gone.md", updated="2025-01-01", fm="status: archived\n", body="x")
+        out = self.cands(root)
+        first = "- [[older]] not updated since 2025-01-02: check it, then update it or set status: archived"
+        second = "- [[second]] not updated since 2025-06-01: check it, then update it or set status: archived"
+        self.assertIn(first, out)
+        self.assertIn(second, out)
+        self.assertLess(out.index(first), out.index(second))
+        self.assertFalse(any("[[gone]]" in l or "[[fresh]]" in l or "[[recent]]" in l for l in out), out)
+
+    def test_stale_days_read_from_layout(self):
+        root = self.tmp / "r4"
+        self.page(root, "projects/older.md", updated="2025-01-02", body="x")
+        self.write(root, ".brain/layout.json", json.dumps({"stale_days": 2000}))
+        self.assertEqual(self.cands(root), ["- nothing to tidy"])
+
+    def test_skips_generated_special_and_weekly_pages(self):
+        root = self.tmp / "r5"
+        old = "---\ntitle: M\nsources: [notes]\nupdated: 2025-01-01\nscope: private\n---\n\nx\n"
+        self.write(root, "wiki/memories.md", old)
+        self.write(root, "wiki/index.md", old)
+        self.write(root, "wiki/weekly/2026-W01.md", old)
+        self.assertEqual(self.cands(root), ["- nothing to tidy"])
+
+    def test_link_to_superseded_page_points_to_successor(self):
+        root = self.tmp / "r6"
+        self.page(root, "projects/old-tool.md", fm="status: superseded\nsuperseded_by: [[new-tool]]\n", body="Old.")
+        self.page(root, "projects/new-tool.md", body="New.")
+        self.page(root, "projects/uses.md", body="We still use [[old-tool]] for billing.")
+        self.page(root, "decisions/2026-01-01-pick.md", body="Chosen over [[old-tool]].")
+        out = self.cands(root)
+        self.assertIn("- [[uses]] links [[old-tool]], replaced by [[new-tool]]: point the link to [[new-tool]] "
+                      "if it means the current fact", out)
+        self.assertFalse(any("pick" in l for l in out), out)
+
+    def test_expired_valid_until_on_active_pages_only(self):
+        root = self.tmp / "r7"
+        self.page(root, "projects/price.md", fm="valid_until: 2026-01-15\n", body="Price is 10.")
+        self.page(root, "projects/old-price.md", fm="valid_until: 2026-01-15\nstatus: superseded\n"
+                  "superseded_by: [[price]]\n", body="x")
+        out = self.cands(root)
+        self.assertIn("- [[price]] valid_until 2026-01-15 has passed", out)
+        self.assertFalse(any("old-price" in l for l in out), out)
+
+    def test_consolidate_command_and_weekly_change_nothing(self):
+        base = self.fresh("base")
+        self.write(base, "wiki/projects/old-tool.md", "---\ntitle: O\nsources: [notes]\nupdated: 2025-01-01\n"
+                   "scope: private\nstatus: superseded\nsuperseded_by: [[new-tool]]\n---\n\nOld.\n")
+        self.write(base, "wiki/projects/new-tool.md", "---\ntitle: N\nsources: [notes]\nupdated: 2026-11-01\n"
+                   "scope: private\n---\n\nNew.\n")
+        self.write(base, "wiki/projects/uses.md", "---\ntitle: U\nsources: [notes]\nupdated: 2026-11-01\n"
+                   "scope: private\n---\n\nWe use [[old-tool]].\n")
+        before = self.snap(base)
+        r = self.brain(base, "consolidate")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("- [[uses]] links [[old-tool]]", r.stdout)
+        self.assertEqual(self.snap(base), before)
+        B.weekly_main(base, now=self.NOW, notify=False)
+        self.assertEqual(self.snap(base), before)
+        label = B.weekly_week(self.NOW)[1]
+        page = (base / "wiki" / "weekly" / f"{label}.md").read_text()
+        self.assertIn("## Tidy candidates", page)
+        self.assertLess(page.index("## Tidy candidates"), page.index("## Next"))
+        self.assertIn("- [[uses]] links [[old-tool]]", page)
