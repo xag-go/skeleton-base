@@ -7040,7 +7040,7 @@ class Release177Tests(unittest.TestCase):
 
     # -- release
     def test_release_number_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.9")
+        self.assertEqual(B.RELEASE, "1.8.10")
         self.assertIn("## v1.8.4 - 2026-12-03", (REPO / "CHANGELOG.md").read_text())
         self.assertIn("## v1.8.0", (REPO / "CHANGELOG.md").read_text())
 
@@ -8185,7 +8185,7 @@ class NoDupTests(HomeBase):
         return mod
 
     def test_release_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.9")
+        self.assertEqual(B.RELEASE, "1.8.10")
         self.assertIn("## v1.8.5 - 2026-12-06", (REPO / "CHANGELOG.md").read_text())
 
     def test_agents_block_has_one_home_rule_and_one_change_log(self):
@@ -8372,7 +8372,7 @@ class Release187Tests(HomeBase):
         return [(l, t) for l, t in self.rows(d)]
 
     def test_release_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.9")
+        self.assertEqual(B.RELEASE, "1.8.10")
         self.assertIn("## v1.8.7 - 2026-12-06", (REPO / "CHANGELOG.md").read_text())
 
     def test_connect_rules_say_one_fact_one_page_and_facts_first(self):
@@ -9334,3 +9334,32 @@ class CodexFixesRound3Tests(unittest.TestCase):
         for _ in range(5000):
             v = [v]
         self.assertTrue(B.has_surrogate(v))
+
+
+class YamlToolIdTests(unittest.TestCase):
+    """1.8.10: re-connect replaces the MCP entry an older release wrote in a YAML config (Hermes, Goose)."""
+    OLD = '  skeleton-base: {"command": "python3", "args": ["/b/tools/brain.py", "mcp", "--base", "/b"]}'
+    NEW = 'skeleton-base: {"command": "python3", "args": ["/b/tools/brain.py", "mcp", "--base", "/b", "--tool", "hermes"]}'
+
+    def test_old_entry_is_replaced_in_place(self):
+        text = "model: x\nmcp_servers:\n" + self.OLD + "\n  other: {}\n"
+        new, undo, note = B.yaml_apply(text, "mcp_servers", self.NEW)
+        self.assertIsNone(note)
+        self.assertEqual(new.count("skeleton-base:"), 1)
+        self.assertIn('"--tool", "hermes"', new)
+        self.assertIn("  other: {}", new)
+        self.assertEqual(B.yaml_undo(new, {"line": self.NEW, "key": "mcp_servers", **undo}), text)
+
+    def test_both_lines_keep_only_the_new_one(self):
+        text = "mcp_servers:\n  " + self.NEW + "\n" + self.OLD + "\n"
+        new, undo, note = B.yaml_apply(text, "mcp_servers", self.NEW)
+        self.assertIsNone(note)
+        self.assertEqual(new.count("skeleton-base:"), 1)
+        self.assertIn('"--tool", "hermes"', new)
+        self.assertIsNone(B.yaml_apply(new, "mcp_servers", self.NEW)[0])     # idempotent afterwards
+
+    def test_foreign_entry_is_not_touched(self):
+        text = 'mcp_servers:\n  skeleton-base: {"command": "other"}\n'
+        new, undo, note = B.yaml_apply(text, "mcp_servers", self.NEW)
+        self.assertIsNone(new)
+        self.assertIn("by hand", note)
