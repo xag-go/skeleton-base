@@ -213,7 +213,7 @@ import time
 import urllib.parse
 
 VERSION = "3"
-RELEASE = "1.8.8"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
+RELEASE = "1.8.9"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
 SRC = pathlib.Path(__file__).resolve().parent.parent          # the skeleton this script came with
 START = f"<!-- base-folder:start v{VERSION} -->"
 END = "<!-- base-folder:end -->"
@@ -318,7 +318,7 @@ GLOSSARY_TERMS = [
     ("superseded_by", "on a superseded page: the name of the page that replaces it (frontmatter `superseded_by:`)."),
     ("valid_until", "the date (YYYY-MM-DD) until which a fact on a page holds; lint warns once it has passed "
                "(frontmatter `valid_until:`)."),
-    ("summary", "one line on a page: what it holds, shown in the index and by the MCP list and search "
+    ("summary", "one line on a page: what it holds (not its state: no status, version or date that changes), shown in the index and by the MCP list and search "
                "(frontmatter `summary:`, 200 characters at most)."),
     ("supersedes", "on a decision page: the decision it replaces."),
     ("weekly", "the Sunday review in wiki/weekly/, written from the log and the doctor (`weekly`)."),
@@ -8504,6 +8504,8 @@ Facts:
 - A fact that changed: find its old copies and fix them, or link to the one page that holds it.
 - Write short lines. One idea per line. Plain words, not jargon, unless the page uses it.
 - A page with status superseded names its successor in superseded_by: follow that link.
+- An old fact is never deleted: set status: superseded and superseded_by: [[new-page]], or status: archived.
+- Each page has a summary: line: what the page holds, never its state (status, version, dates that change).
 - Say how a fact was checked, e.g. (checked: read the file, 2026-12-07), or (not confirmed).
 
 Saving:
