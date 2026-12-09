@@ -10315,3 +10315,11 @@ class CodexSkillsTwiceTests(HomeBase):
         self.write(self.home, ".codex/skills/grill-me/SKILL.md", "---\nname: grill-me\n---\n")
         out = self.ok("doctor", "--base", str(self.base)).stdout
         self.assertNotIn("Codex reads both", out)
+
+
+class RecallReview5Tests(unittest.TestCase):
+    def test_title_key_hides_title(self):
+        k = B._title_key("my key sk-" + "abcdefghijklmnopqrstuvwxyz123")
+        self.assertNotIn("sk-", k)
+        self.assertEqual(k, B._title_key("my key sk-" + "abcdefghijklmnopqrstuvwxyz123"))
+        self.assertNotEqual(k, B._title_key("renamed"))

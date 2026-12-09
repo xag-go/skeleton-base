@@ -8584,6 +8584,12 @@ def hermes_dbs(home, env=None):
     return out
 
 
+def _title_key(title):
+    """A fingerprint of a Hermes session title for the recall cache: a rename refreshes the digest, and the raw title
+    (which may hold a secret) is never written to the cache (1.8.13 review 4)."""
+    return hashlib.sha256((title or "").encode("utf-8", "replace")).hexdigest()[:16]
+
+
 def hermes_digest(con, sid, started, title, cwd, n, profile, home):
     """One Hermes session's digest (1.8.13) from its state.db, read-only: the same fields as a transcript digest.
     Tool calls named write_file or patch give the files (their `path` argument); a missing table or column gives less,
@@ -8639,7 +8645,7 @@ def hermes_digest(con, sid, started, title, cwd, n, profile, home):
         if not reported and isinstance(res.get("resolved_path"), str) and res["resolved_path"].strip():
             reported = [res["resolved_path"].strip()]
         for t in reported or req:                       # the result's own paths win over the requested ones
-            if os.path.isabs(t) or not cwd.startswith("/"):
+            if os.path.isabs(t) or t.startswith("~") or not cwd.startswith("/"):   # ~/x stays home-relative
                 files.add(t)
             else:                                       # relative and no absolute path from the result: the session cwd
                 files.add(os.path.normpath(os.path.join(cwd, t)))
@@ -8692,7 +8698,7 @@ def hermes_recall(home, old):
                 key = f"{db}#{sid}"
                 ent = old.get(key)
                 same = isinstance(ent, dict) and ent.get("size") == int(n or 0) and ent.get("mtime") == mtime \
-                    and ent.get("title") == (title or "")
+                    and ent.get("title") == _title_key(title)
                 d = ent.get("digest") if same else None
                 if not _recall_valid(d):
                     try:
@@ -8700,7 +8706,7 @@ def hermes_recall(home, old):
                                           profile, home)
                     except (sqlite3.Error, OSError, ValueError, TypeError):
                         continue
-                entries[key] = {"size": int(n or 0), "mtime": mtime, "title": title or "", "digest": d}
+                entries[key] = {"size": int(n or 0), "mtime": mtime, "title": _title_key(title), "digest": d}
                 digests.append(d)
         except sqlite3.Error:
             pass
