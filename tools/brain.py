@@ -6032,6 +6032,8 @@ class Connector:
         if prev.get("home") and prev["home"] != str(self.home):
             raise SystemExit(f"connect: this base is connected for another user ({prev['home']}); "
                              "run disconnect as that user first")
+        if os.path.normpath(str(self.home)) == os.path.normpath(str(home_dir())):
+            registry_env(self.base, self.home)      # same answer from any caller env (watcher vs shell)
         rec = {"home": str(self.home), "connected": prev.get("connected") or today(),
                "blocks": dict(prev.get("blocks", {})), "hooks": dict(prev.get("hooks", {})),
                "timer": dict(prev.get("timer", {})), "watch": dict(prev.get("watch", {})),
@@ -11478,14 +11480,41 @@ def preset_wanted(base, home, found, env=None):
     out = {}
     for key, hows in sorted(TOOL_HOMES.items()):
         var = next((v for v, how in hows if how in ("dir", "home")), None)
-        if not var or key in found:
+        if not var:
             continue
         name = ENGINE_NAMES.get(key, key.strip(".").replace("/", "-"))
         cur = env.get(var)
+        # 2026-12-09: a tool found only in its own pre-set folder (the variable points into engines/<name>) stays
+        # pre-set. Dropping it there removed the variable from the env files, so the next run without it found
+        # the tool absent and pre-set it again: the skill roots flipped between runs (GEMINI_CLI_HOME).
+        if key in found and not (cur and in_dir(cur, base / "engines" / name)):
+            continue
         if name in reg or os.path.lexists(home / key) or (cur and not in_dir(cur, base / "engines" / name)):
             continue
         out[name] = var
     return out
+
+
+_REG_ENV_SET = set()       # variables registry_env put in os.environ itself (taken out again on the next call)
+
+
+def registry_env(base, home):
+    """Give this process the engines variables the env files give every new one (engines.json: adopted + pre-set),
+    for each that is not set: connect then sees the same tool folders, skill roots and presets whether it runs in
+    a fresh shell, an old one, or the long-running watcher started before a variable was added (2026-12-09).
+    A variable the caller set itself is kept; ones added by an earlier call are taken out first."""
+    for var in list(_REG_ENV_SET):
+        os.environ.pop(var, None)
+    _REG_ENV_SET.clear()
+    reg = reg_load(base, ENGINES_REG)
+    preset = set((reg.get("preset") or {}).values())
+    keys = {v: k for k, hows in TOOL_HOMES.items() for v, how in hows if how in ("dir", "home")}
+    for var, val in env_lines(base, reg).values():                           # what the env files hold
+        if var in preset and var in keys and os.path.lexists(pathlib.Path(home) / keys[var]):
+            continue                      # a pre-set tool now at its usual place: connect must see it there (adopt)
+        if not os.environ.get(var):
+            os.environ[var] = val
+            _REG_ENV_SET.add(var)
 
 
 def env_block(path, vals):

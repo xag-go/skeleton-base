@@ -6674,6 +6674,28 @@ class PresetTests(ToolHome):
         self.assertEqual((e["mode"], e["env"]), ("adopted", "CODEX_HOME"))
 
 
+    def test_a_tool_found_in_its_preset_folder_stays_preset_from_any_env(self):
+        """2026-12-09: Gemini found only through GEMINI_CLI_HOME (its settings in engines/gemini) dropped its preset,
+        so the next connect without the variable pre-set it again and the skill roots flipped (Codex skills moved
+        between ~/.agents/skills and $CODEX_HOME/skills). Same answer now with and without the variable."""
+        self.bins("codex")
+        self.write(self.home, ".codex/config.toml", 'model = "x"\n')
+        self.ok("connect")
+        gh = self.base / "engines/gemini"
+        self.write(gh, ".gemini/settings.json", "{}\n")                     # e.g. another kit's settings for it
+        conf = self.home / ".config/environment.d/60-base-engines.conf"
+        states = []
+        for env in ({"GEMINI_CLI_HOME": str(gh)}, {}, {"GEMINI_CLI_HOME": str(gh)}, {}):
+            r = self.hb("connect", env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            states.append((conf.read_text(), os.path.islink(self.home / ".agents/skills"),
+                           sorted(p.name for p in (self.home / ".codex/skills").glob("*"))
+                           if (self.home / ".codex/skills").is_dir() else []))
+            self.assertIn(f"GEMINI_CLI_HOME={gh}", states[-1][0])
+        self.assertEqual(len(set(map(repr, states))), 1, states)
+        self.assertNotIn("base-home", states[-1][2])                     # never in both places for Codex
+
+
 class AutoAdoptUnknownTests(WatchBase):
     """1.7.0 Q2: a new AI folder that appears in HOME is adopted into engines/ by watch (no setting known: a link,
     reported); learned for next time; disconnect gives it back."""
