@@ -7112,7 +7112,7 @@ class Release177Tests(unittest.TestCase):
 
     # -- release
     def test_release_number_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.14")
+        self.assertEqual(B.RELEASE, "1.8.15")
         self.assertIn("## v1.8.4 - 2026-12-03", (REPO / "CHANGELOG.md").read_text())
         self.assertIn("## v1.8.0", (REPO / "CHANGELOG.md").read_text())
 
@@ -8543,7 +8543,7 @@ class NoDupTests(HomeBase):
         return mod
 
     def test_release_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.14")
+        self.assertEqual(B.RELEASE, "1.8.15")
         self.assertIn("## v1.8.5 - 2026-12-06", (REPO / "CHANGELOG.md").read_text())
 
     def test_agents_block_has_one_home_rule_and_one_change_log(self):
@@ -8711,7 +8711,7 @@ class Release187Tests(HomeBase):
         return [(l, t) for l, t in self.rows(d)]
 
     def test_release_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.14")
+        self.assertEqual(B.RELEASE, "1.8.15")
         self.assertIn("## v1.8.7 - 2026-12-06", (REPO / "CHANGELOG.md").read_text())
 
     def test_connect_rules_say_one_fact_one_page_and_facts_first(self):

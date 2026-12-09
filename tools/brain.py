@@ -6073,7 +6073,8 @@ class Connector:
                "skills": dict(prev.get("skills", {})), "mcp": bool(mcp or prev.get("mcp")),
                "dirs": {k: list(v) for k, v in (prev.get("dirs") or {}).items()},
                "dir_hooks": dict(prev.get("dir_hooks", {})), "registry": dict(prev.get("registry", {})),
-               **{x: prev[x] for x in ("skills_link", "skills_refused", "codex_hooks", "skill_links", "skill_link_dirs") if x in prev}}
+               # same order as connect sets them (skill links, then the Codex hook), so a second connect writes the same bytes
+               **{x: prev[x] for x in ("skills_link", "skills_refused", "skill_links", "skill_link_dirs", "codex_hooks") if x in prev}}
 
         never = [x.removeprefix("~/") for x in watch_cfg(self.base).get("never", []) if isinstance(x, str)]
         skip = lambda r: any(fnmatch.fnmatchcase(r, g) or r.startswith(g.rstrip("/") + "/") for g in never)
