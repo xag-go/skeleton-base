@@ -16,6 +16,11 @@ Changes to the skeleton structure and tools (not to anyone's content).
 - The daily sessions page refresh also refreshes the recall cache.
 - The MCP behaviour text names `recall` in its Tools line and has one rule line for past sessions.
 - The recall cache format is now version 3, so an old cache is rebuilt once.
+- `connect` gives the same skill folders from any environment: a tool found only in its own pre-set folder in the base
+  (e.g. Gemini through GEMINI_CLI_HOME) stays pre-set (before, Codex skills moved between ~/.agents/skills and
+  $CODEX_HOME/skills on every run).
+- `connect` and the watcher fill in engines variables from engines.json that their own environment lacks (except a
+  pre-set tool now at its usual home place), so a watcher started before an env change decides like a new shell.
 
 ## v1.8.12 - 2026-12-09
 
