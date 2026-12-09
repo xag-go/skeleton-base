@@ -9,8 +9,8 @@ Changes to the skeleton structure and tools (not to anyone's content).
 - At most 3 files are shown per edit, 5 lines in all. Same facts-only notice; once per session and file; never blocks.
 - `connect` adds the Codex hook to `~/.codex/hooks.json` (once; Codex asks you to trust it once). `disconnect` removes
   only that entry.
-- Hermes is not installed by `connect`: its shell hooks need consent, and its `pre_tool_call` ignores the `context`
-  key the hook prints, so the Hermes command has no visible effect yet.
+- `recall-hook --tool hermes` has NO EFFECT today: Hermes' `pre_tool_call` ignores the `context` key the hook prints.
+  Hermes is NOT installed by `connect` (its shell hooks need consent first).
 
 ## v1.8.13 - 2026-12-09
 

@@ -10486,3 +10486,57 @@ class RecallToolsTests(HomeBase):
         r = self.hb("connect", "--base", str(self.base))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual((self.home / ".codex/hooks.json").read_text(), "{not json")
+
+
+class RecallReviewP3Tests(HomeBase):
+    """1.8.14 review: a re-add after a hand removal takes a fresh backup; a moved base updates our one Codex entry;
+    removing a group before a later one says so; Hermes has no effect and is documented as such."""
+
+    def codex_home(self, text):
+        self.write(self.home, ".codex/config.toml", "")
+        self.write(self.home, ".codex/hooks.json", text)
+
+    def test_readd_after_hand_removal_takes_a_fresh_backup(self):
+        self.write(self.home, ".claude.json", "{}\n")
+        self.codex_home(json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "a"}]}]}}))
+        self.hb("connect", "--base", str(self.base))
+        # the user removes our entry by hand and adds a setting of their own
+        cur = json.loads((self.home / ".codex/hooks.json").read_text())
+        cur["hooks"].pop("PreToolUse")
+        cur["notify"] = "by-hand"
+        (self.home / ".codex/hooks.json").write_text(json.dumps(cur))
+        self.hb("connect", "--base", str(self.base))                  # re-adds ours
+        self.hb("disconnect", "--base", str(self.base))
+        left = json.loads((self.home / ".codex/hooks.json").read_text())
+        self.assertEqual(left.get("notify"), "by-hand", "a stale backup would have dropped the hand edit")
+        self.assertNotIn("PreToolUse", left["hooks"])
+
+    def test_moved_base_updates_the_one_entry_in_place(self):
+        old = {"hooks": {"PreToolUse": [{"matcher": "apply_patch", "hooks": [{"type": "command", "command":
+               "python3 /old/brain.py recall-hook --tool codex --base /old # skeleton-recall-hook"}]}]}}
+        self.write(self.home, ".claude.json", "{}\n")
+        self.codex_home(json.dumps(old))
+        self.hb("connect", "--base", str(self.base))
+        text = (self.home / ".codex/hooks.json").read_text()
+        self.assertEqual(text.count("# skeleton-recall-hook"), 1)
+        self.assertNotIn("/old/brain.py", text)
+        self.assertIn(str(self.base), text)
+
+    def test_removal_before_a_later_group_says_codex_may_ask_again(self):
+        self.write(self.home, ".claude.json", "{}\n")
+        self.codex_home(json.dumps({"hooks": {}}))
+        self.hb("connect", "--base", str(self.base))
+        cur = json.loads((self.home / ".codex/hooks.json").read_text())
+        cur["hooks"]["PreToolUse"].append({"matcher": "Bash", "hooks": [{"type": "command", "command": "later"}]})
+        (self.home / ".codex/hooks.json").write_text(json.dumps(cur))
+        r = self.hb("disconnect", "--base", str(self.base))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("Codex may ask you to trust the later hooks again", r.stdout)
+        left = json.loads((self.home / ".codex/hooks.json").read_text())
+        self.assertEqual(left["hooks"]["PreToolUse"], [{"matcher": "Bash", "hooks": [{"type": "command", "command": "later"}]}])
+
+    def test_hermes_tool_is_documented_as_no_effect(self):
+        changelog = (REPO / "CHANGELOG.md").read_text()
+        self.assertIn("`recall-hook --tool hermes` has NO EFFECT today", changelog)
+        self.assertIn("NOT installed", changelog)
+        self.assertIn("NO EFFECT today", B.recall_hook.__doc__)

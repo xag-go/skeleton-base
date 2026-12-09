@@ -29,4 +29,4 @@ The `recall` command reads the AI tools' own transcripts (read-only). Nothing fr
 only a derived cache lives in `.brain/recall.json`.
 Since 1.8.13 it also reads Claude Code subagent sessions and Hermes sessions (state.db, read-only), and a
 PreToolUse hook (`recall-hook`) shows other sessions' changes to a file before an edit: Claude Code, and Codex
-(`apply_patch`, installed by `connect`). `recall-hook --tool hermes` is ready but Hermes is not installed (its hooks need consent).
+(`apply_patch`, installed by `connect`). `recall-hook --tool hermes` has no effect today (Hermes ignores its `context` key) and is not installed.

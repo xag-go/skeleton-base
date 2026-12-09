@@ -48,7 +48,7 @@ Daily use (run inside a base, or pass --root DIR)
   recall --id ID               one session's details (ID: the start of its id)
   recall --file PATH           the sessions that changed that file
   recall-hook [--tool claude-code|codex|hermes]  PreToolUse hook (Claude Code edit tools; Codex apply_patch;
-                               Hermes write_file/patch): adds one line
+                               Hermes write_file/patch, no effect yet): adds one line
                                (date, tool, short id, file count) about other sessions that changed that file, from
                                the recall cache only; once per session and file; never blocks, never fails
   check                        AGENTS.md size, pointer files, settings, registry
@@ -7462,14 +7462,49 @@ class Connector:
         self.frugal_give_back()
         return self.log
 
+    def _codex_strip(self, rel):
+        """Removes every handler of ours (the CODEX_MARK comment, whatever its path) from a hooks.json. Returns
+        (data, shifted): the new dict or None (nothing of ours, or unreadable), and whether a group after ours moved.
+        A group left empty is removed; Codex trust keys count groups, so a later group may ask for trust again."""
+        cur = read(self.home / rel)
+        if cur is None:
+            return None, False
+        try:
+            data = json.loads(cur)
+        except ValueError:
+            self.log.append(f"{tool_tilde(rel)} is not valid JSON: the Codex recall-hook was not removed")
+            return None, False
+        hooks = data.get("hooks") if isinstance(data, dict) else None
+        if not (isinstance(hooks, dict) and isinstance(hooks.get("PreToolUse"), list)):
+            return None, False
+        entries, keep, shifted, hit = hooks["PreToolUse"], [], False, False
+        for i, e in enumerate(entries):
+            if isinstance(e, dict) and isinstance(e.get("hooks"), list) and any(_codex_ours(x) for x in e["hooks"]):
+                hit = True
+                e["hooks"] = [x for x in e["hooks"] if not _codex_ours(x)]
+                if not e["hooks"]:
+                    shifted = shifted or i < len(entries) - 1      # Codex keys trust by group position
+                    continue
+            keep.append(e)
+        if not hit:
+            return None, False
+        if keep:
+            hooks["PreToolUse"] = keep
+        else:
+            del hooks["PreToolUse"]
+        return data, shifted
+
     def merge_codex_hooks(self, rec):
-        """1.8.14: the PreToolUse recall-hook for Codex apply_patch edits, added to the hooks.json Codex reads. Its
-        other entries (Frugal-Bridge's) are kept. Disconnect puts back the exact old file when it is still ours, else
-        removes only our entry. Codex asks you to trust a new hook once (its hooks screen); until then it does not run."""
+        """1.8.14: the PreToolUse recall-hook for Codex apply_patch edits, in the hooks.json Codex reads. Our handler is
+        found by its CODEX_MARK comment, so a moved base updates it in place; a copy under another path (the Codex dir
+        moved) is removed. Other entries (Frugal-Bridge's) are kept. A re-add after a hand removal takes a fresh backup,
+        so disconnect never restores a stale file. Codex asks you to trust a new hook once (its hooks screen)."""
         r = self.L(CODEX_HOOKS)
         p = self.home / r
         old = rec.get("codex_hooks") if isinstance(rec.get("codex_hooks"), dict) else {}
-        same = old.get("file") == r                          # re-connect: keep the first connect's record
+        same = old.get("file") == r
+        if old.get("file") and not same:                       # the Codex dir moved: drop our copy there
+            self._codex_strip(old["file"])
         try:
             data = load_json(p, tool_tilde(r))
         except SystemExit as e:
@@ -7478,21 +7513,26 @@ class Connector:
         if not isinstance(data, dict):
             data = {}
         hooks = data.setdefault("hooks", {})
-        if not isinstance(hooks, dict):
-            self.log.append(f"recall-hook for Codex not added: {tool_tilde(r)} has no hooks object (fix it by hand)")
+        entries = hooks.setdefault("PreToolUse", []) if isinstance(hooks, dict) else None
+        if not isinstance(hooks, dict) or not isinstance(entries, list):
+            self.log.append(f"recall-hook for Codex not added: {tool_tilde(r)} has no hooks/PreToolUse list (fix it by hand)")
             return
-        cmd = recall_hook_cmd(self.base, "codex")
-        entries = hooks.setdefault("PreToolUse", [])
-        if not isinstance(entries, list):
-            self.log.append(f"recall-hook for Codex not added: {tool_tilde(r)} has no PreToolUse list (fix it by hand)")
+        cmd = recall_hook_cmd(self.base, "codex") + f" {CODEX_MARK}"
+        ours_now = any(_codex_ours(x) for e in entries if isinstance(e, dict) for x in (e.get("hooks") or [])
+                       if isinstance(x, dict))
+        if ours_now and same and old.get("command") == cmd:    # already in place: nothing to write
+            rec["codex_hooks"] = old
             return
-        if any(x.get("command") == cmd for e in entries if isinstance(e, dict)
-               for x in (e.get("hooks") or []) if isinstance(x, dict)):
-            rec["codex_hooks"] = old if same else {"file": r, "command": cmd, "created": not p.exists(), "sha": None}
-            return
-        existed = p.exists()
-        previous = old.get("previous") if same else (self.backup(r) if existed else None)
-        created = old.get("created", not existed) if same else not existed
+        if ours_now:                                           # our handler under another path: update it in place
+            data, _ = self._codex_strip(r)
+            data = data or {}
+            hooks = data.setdefault("hooks", {})
+            entries = hooks.setdefault("PreToolUse", [])
+            previous = old.get("previous") if same else None
+            created = old.get("created", False) if same else False
+        else:
+            previous = self.backup(r) if p.exists() else None   # fresh backup: the file as it is now
+            created = not p.exists()
         entries.append({"matcher": "apply_patch", "hooks": [{"type": "command", "command": cmd}]})
         text = dump_json(data)
         write(p, text)
@@ -7510,28 +7550,16 @@ class Connector:
             elif h.get("created"):
                 p.unlink(); self.log.append(f"removed {tool_tilde(h['file'])}")
             return
-        try:
-            data = json.loads(cur)
-        except ValueError:
-            self.log.append(f"{tool_tilde(h['file'])} is not valid JSON: the Codex recall-hook was not removed")
+        data, shifted = self._codex_strip(h["file"])
+        if data is None:
             return
-        hooks = data.get("hooks") if isinstance(data, dict) else None
-        if isinstance(hooks, dict) and isinstance(hooks.get("PreToolUse"), list):
-            keep = []
-            for e in hooks["PreToolUse"]:
-                if isinstance(e, dict) and isinstance(e.get("hooks"), list):
-                    e["hooks"] = [x for x in e["hooks"] if not (isinstance(x, dict) and x.get("command") == h["command"])]
-                    if not e["hooks"]:
-                        continue
-                keep.append(e)
-            if keep:
-                hooks["PreToolUse"] = keep
-            else:
-                del hooks["PreToolUse"]
         if h.get("created") and data == {"hooks": {}}:
             p.unlink(); self.log.append(f"removed {tool_tilde(h['file'])}")
         else:
             write(p, dump_json(data)); self.log.append(f"removed the Codex recall-hook from {tool_tilde(h['file'])}")
+        if shifted:
+            self.log.append("a Codex hook group after the recall-hook moved up: Codex may ask you to trust the later "
+                            "hooks again (its hooks screen)")
 
     def unmerge_hooks(self, h):
         r = h["file"]
@@ -8456,6 +8484,7 @@ RECALL_HOOK_TOOL_NAMES = {"claude-code": RECALL_HOOK_TOOLS, "codex": ("apply_pat
 RECALL_HOOK_MAX_FILES = 3                                   # 1.8.14: a patch shows at most 3 files (5 lines)
 RECALL_PATCH_HEADER = re.compile(r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+?)\s*$", re.M)
 CODEX_HOOKS = ".codex/hooks.json"                           # 1.8.14: where Codex reads its hooks
+CODEX_MARK = "# skeleton-recall-hook"                        # 1.8.14: the comment that marks our Codex handler
 RECALL_HOOK_TTL, RECALL_HOOK_ENTRIES = 7 * 86400, 2          # the hook adds 2 entry lines + 1 details line
 PR_URL = re.compile(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/\d+")
 PATCH_FILE = re.compile(r"\*\*\* (?:Add|Update|Delete) File: ([^\n\\\"]+)")     # Codex apply_patch lines
@@ -15117,6 +15146,11 @@ def _hook_shown(state_path, now):
     return {k: v for k, v in shown.items() if isinstance(v, (int, float)) and now - v < RECALL_HOOK_TTL}
 
 
+def _codex_ours(x):
+    """True for a Codex hook handler that connect wrote (its command carries CODEX_MARK), whatever the base path."""
+    return isinstance(x, dict) and CODEX_MARK in str(x.get("command", ""))
+
+
 def _hook_patch_paths(body):
     """The file paths named by an apply_patch / patch body (`*** Add|Update|Delete File:`, `*** Move to:`), in
     order, without repeats (1.8.14)."""
@@ -15160,7 +15194,7 @@ def recall_hook(root, raw, home=None, tool="claude-code"):
     """The hook JSON (a string) that adds other sessions' recent changes to the file(s) an edit is about to change,
     else None (1.8.13; 1.8.14: tool = claude-code | codex | hermes). Reads the recall cache only: no transcript is
     opened, so it is fast. Each (session, file) pair is shown once (state in .brain/recall-hook.json, kept 7 days).
-    Never denies; never raises. Hermes shell hooks read the `context` key, which its pre_tool_call ignores (1.8.14)."""
+    Never denies; never raises. Hermes (1.8.14): the `context` key has NO EFFECT today, its pre_tool_call ignores it; Hermes is not installed."""
     try:
         d = json.loads(raw)
         if not isinstance(d, dict):
