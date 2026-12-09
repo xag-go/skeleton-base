@@ -25,8 +25,17 @@ from unittest import mock
 REPO = pathlib.Path(__file__).resolve().parent.parent
 BRAIN = REPO / "tools" / "brain.py"
 # tests must never read the real tool homes: drop them (a test that needs one sets it itself)
-for _v in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "HERMES_HOME", "FRUGAL_HOME", "GEMINI_CLI_HOME", "COPILOT_HOME",
-           "OPENCLAW_STATE_DIR", "OPENCLAW_HOME"):      # the live environment never steers a test (1.7.5)
+_TOOL_VARS = ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "HERMES_HOME", "FRUGAL_HOME", "GEMINI_CLI_HOME", "COPILOT_HOME",
+              "OPENCLAW_STATE_DIR", "OPENCLAW_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME")
+# 1.8.14 leak guard: the real places a test must never write, noted before the environment is cleaned
+_REAL_HOME = pathlib.Path(os.path.expanduser("~"))
+_REAL_DIRS = sorted({str(pathlib.Path(x).resolve()) for x in
+                     [os.environ.get(v) for v in _TOOL_VARS if os.environ.get(v)]
+                     + [_REAL_HOME / d for d in (".agents/skills", ".claude", ".codex", ".gemini", ".hermes", ".copilot",
+                                                 ".config/skeleton-base", ".frugal-bridge")]
+                     if os.path.isdir(x)})
+_SUITE_START = time.time()
+for _v in _TOOL_VARS:                                   # the live environment never steers a test (1.7.5)
     os.environ.pop(_v, None)
 
 FRUGAL_SRC = pathlib.Path(os.environ.get("FRUGAL_BRIDGE_SRC") or os.path.expanduser("~/frugal-bridge"))
@@ -57,6 +66,42 @@ def force_rmtree(path):
 
 
 _ISOLATED_HOME = tempfile.TemporaryDirectory(prefix="skb-home-")    # a test never sees the real home
+# 1.8.14: in-process tests too (brain_module(), Connector): HOME itself points at the fake home for the whole run, so
+# home_dir() and ~ can never reach the real ~/.agents/skills (a link to the live base's skills: a test wrote base-x there).
+os.environ["HOME"] = _ISOLATED_HOME.name
+
+
+def _leaks(since=None):
+    """Files under the real tool homes changed during this run that name a test temp folder (skb-...)."""
+    since = _SUITE_START if since is None else since
+    mark = re.compile(r"skb-[a-z]*-?[a-z0-9_]{6,}")
+    out = []
+    for d in _REAL_DIRS:
+        for dp, dns, fns in os.walk(d, followlinks=False):
+            dns[:] = [x for x in dns if x not in ("projects", "sessions", "logs", "cache", "node_modules", ".git",
+                                                  "file-history", "shell-snapshots", "todos", "debug", "statsig")]
+            for fn in fns:
+                f = os.path.join(dp, fn)
+                try:
+                    st = os.lstat(f)
+                    if st.st_mtime < since or st.st_size > 1_000_000 or not stat.S_ISREG(st.st_mode):
+                        continue
+                    with open(f, encoding="utf-8", errors="ignore") as h:
+                        if mark.search(h.read()):
+                            out.append(f)
+                except OSError:
+                    pass
+            for x in dns:                               # a folder named after a test fixture is a leak too
+                if x.startswith(("base-x", "skb-")) and os.lstat(os.path.join(dp, x)).st_mtime >= since:
+                    out.append(os.path.join(dp, x))
+    return out
+
+
+def tearDownModule():
+    """1.8.14: fail the run when any test wrote into the real tool homes (owner 2026-12-09: tests leave no trace)."""
+    leaked = _leaks()
+    if leaked:
+        raise AssertionError("tests wrote into the real tool homes: " + ", ".join(leaked[:10]))
 _FAKE_BIN = tempfile.TemporaryDirectory(prefix="skb-bin-")          # programs on PATH: only the ones a test makes
 
 
@@ -10679,3 +10724,26 @@ class SkillLinkTests(ToolHome):
         (sk / "big.bin").write_bytes(b"a" * big)
         self.ok("connect")
         self.assertEqual(os.path.getsize(self.dst() / "big.bin"), big)
+
+
+class LeakGuardTests(unittest.TestCase):
+    """1.8.14: the suite's own guard against writes into the real tool homes."""
+
+    def test_home_is_isolated_for_in_process_tests(self):
+        self.assertEqual(os.environ["HOME"], _ISOLATED_HOME.name)
+        self.assertNotEqual(pathlib.Path(os.path.expanduser("~")).resolve(), _REAL_HOME.resolve())
+        for v in ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "HERMES_HOME", "GEMINI_CLI_HOME", "XDG_CONFIG_HOME"):
+            self.assertNotIn(v, os.environ)
+
+    def test_guard_finds_a_file_naming_a_test_folder_and_a_fixture_folder(self):
+        with tempfile.TemporaryDirectory() as d:
+            live = pathlib.Path(d) / "skills"
+            (live / "base-x").mkdir(parents=True)
+            (live / "base-x" / "SKILL.md").write_text("base at /tmp/skb-test-ab12cd34/base\n")
+            (live / "fine").mkdir()
+            (live / "fine" / "SKILL.md").write_text("nothing\n")
+            with mock.patch(f"{__name__}._REAL_DIRS", [str(live)]):
+                got = _leaks(since=0)
+        self.assertTrue(any(g.endswith("base-x/SKILL.md") for g in got), got)
+        self.assertTrue(any(g.endswith("/base-x") for g in got), got)
+        self.assertFalse(any("fine" in g for g in got), got)
