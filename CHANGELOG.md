@@ -8,7 +8,8 @@ Changes to the skeleton structure and tools (not to anyone's content).
   labelled `claude-code-sub`, show their parent session, and their first message is shown as the brief. `--no-sub`
   hides them.
 - `recall` reads Hermes sessions from its `state.db` (read-only): the asked text, the files written by its
-  `write_file` and `patch` calls (a patch-mode body's file headers too), the PRs and the last message. A Hermes
+  `write_file` and `patch` calls that succeeded (the paths the result reports; a patch body's file headers too),
+  the PRs and the last message. A renamed Hermes session shows its new title. A Hermes
   profile home (HERMES_HOME pointing at a profile) still finds the main db and every profile's db, each once. Hermes ids look like `hermes:<profile>:<session>`.
 - New hook `brain.py recall-hook`: before Claude Code edits a file, it adds one line with the date, tool, short id and
   file count of other sessions that changed that file, plus a `details:` line for `recall --id`. It never shows past

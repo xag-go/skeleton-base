@@ -9905,6 +9905,88 @@ class RecallReview2Tests(unittest.TestCase):
             self.assertFalse(B._recall_valid({**d, "start": bad}))
 
 
+class RecallReview4Tests(HomeBase):
+    """1.8.13 review 3 (Codex): Hermes edits follow the tool results, every Hermes tree is scanned once, the cwd is
+    redacted, and a rename shows."""
+
+    def hermes_db(self, sid="q1", cwd=None, title="Edit the notes"):
+        db = self.home / ".hermes/state.db"
+        db.parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(db)
+        con.executescript("""
+            CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, title TEXT, cwd TEXT, started_at REAL, message_count INTEGER);
+            CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, content TEXT,
+                                   tool_calls TEXT, tool_call_id TEXT, tool_name TEXT, timestamp REAL);
+        """)
+        con.execute("INSERT INTO sessions VALUES (?, 'desktop', ?, ?, 1796800000.0, 9)",
+                    (sid, title, cwd or str(self.home / "proj")))
+        return con
+
+    def call(self, cid, name, args):
+        return json.dumps([{"id": cid, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}])
+
+    def test_edits_follow_successful_results(self):
+        h = self.home
+        con = self.hermes_db("q1")
+        abs_a = str(h / "work/a.md")
+        rows = [
+            ("q1", "user", "Edit", None, None, None, 1.0),
+            ("q1", "assistant", None, self.call("c1", "write_file", {"path": "notes/a.md", "content": "x"}), None, None, 2.0),
+            ("q1", "tool", json.dumps({"bytes_written": 1, "files_modified": [abs_a]}), None, "c1", "write_file", 3.0),
+            ("q1", "assistant", None, self.call("c2", "patch", {"mode": "replace", "path": str(h / "work/bad.md")}), None, None, 4.0),
+            ("q1", "tool", json.dumps({"success": False, "error": "no match"}), None, "c2", "patch", 5.0),
+            ("q1", "assistant", None, self.call("c3", "write_file", {"path": str(h / "work/unanswered.md")}), None, None, 6.0),
+            ("q1", "assistant", None, self.call("c4", "write_file", {"path": "rel/b.md"}), None, None, 7.0),
+            ("q1", "tool", json.dumps({"bytes_written": 2}), None, "c4", "write_file", 8.0),
+            ("q1", "assistant", None, self.call("c5", "patch", {"mode": "replace", "path": "resolved.md"}), None, None, 9.0),
+            ("q1", "tool", json.dumps({"success": True, "resolved_path": str(h / "proj/resolved.md")}), None, "c5", "patch", 10.0),
+        ]
+        con.executemany("INSERT INTO messages (session_id, role, content, tool_calls, tool_call_id, tool_name, timestamp) "
+                        "VALUES (?,?,?,?,?,?,?)", [(r[0], r[1], r[2], r[3], r[4], r[5], r[6]) for r in rows])
+        con.commit()
+        con.close()
+        d = {x["id"]: x for x in B.recall_digests(self.base, h) if x["tool"] == "hermes"}["hermes:main:q1"]
+        self.assertEqual(d["files"], sorted(["~/proj/rel/b.md", "~/proj/resolved.md", "~/work/a.md"]),
+                         "failed, unanswered and result-less calls are not counted; result paths win")
+
+    def test_every_hermes_tree_is_scanned_once(self):
+        h = self.home
+        alt = h / "alt-hermes"
+        alt.mkdir()
+        (alt / "state.db").touch()
+        (h / ".hermes/state.db").parent.mkdir(parents=True, exist_ok=True)
+        (h / ".hermes/state.db").touch()
+        found = B.hermes_dbs(h, env={"HERMES_HOME": str(alt)})
+        resolved = [p.resolve() for p in found]
+        self.assertEqual(len(resolved), len(set(resolved)))
+        self.assertIn((alt / "state.db").resolve(), resolved)
+        self.assertIn((h / ".hermes/state.db").resolve(), resolved)
+
+    def test_hermes_cwd_is_redacted(self):
+        key = "sk-" + "abcdefghijklmnopqrstuvwxyz123"
+        con = self.hermes_db("q2", cwd=str(self.home / ("proj-" + key)))
+        con.execute("INSERT INTO messages (session_id, role, content, timestamp) VALUES ('q2','user','hi',1.0)")
+        con.commit()
+        con.close()
+        d = {x["id"]: x for x in B.recall_digests(self.base, self.home) if x["tool"] == "hermes"}["hermes:main:q2"]
+        self.assertNotIn(key, d["cwd"])
+        self.assertIn("[", d["cwd"])
+
+    def test_a_renamed_hermes_session_shows_the_new_title(self):
+        con = self.hermes_db("q3", title="Old name")
+        con.execute("INSERT INTO messages (session_id, role, content, timestamp) VALUES ('q3','user','hi',1.0)")
+        con.commit()
+        con.close()
+        first = {x["id"]: x for x in B.recall_digests(self.base, self.home) if x["tool"] == "hermes"}
+        self.assertEqual(first["hermes:main:q3"]["title"], "Old name")
+        con = sqlite3.connect(self.home / ".hermes/state.db")
+        con.execute("UPDATE sessions SET title = 'New name' WHERE id = 'q3'")
+        con.commit()
+        con.close()
+        again = {x["id"]: x for x in B.recall_digests(self.base, self.home) if x["tool"] == "hermes"}
+        self.assertEqual(again["hermes:main:q3"]["title"], "New name")
+
+
 class RecallReview3Tests(HomeBase):
     """1.8.13 review (Codex): structured notice only, Hermes patch mode and profile roots, a bounded hook lock."""
 
@@ -9943,7 +10025,8 @@ class RecallReview3Tests(HomeBase):
         con.executescript("""
             CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, title TEXT, cwd TEXT, started_at REAL, message_count INTEGER);
             CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, content TEXT,
-                                   tool_calls TEXT, timestamp REAL);
+                                   tool_calls TEXT, timestamp REAL,
+                                   tool_call_id TEXT, tool_name TEXT);
         """)
         con.execute("INSERT INTO sessions VALUES ('p1', 'desktop', 'Patch', ?, 1796800000.0, 2)", (str(h),))
         body = "*** Begin Patch\n*** Update File: " + str(h / "docs/a.md") + "\n*** Add File: " + str(h / "docs/b.md") + \
@@ -9953,9 +10036,13 @@ class RecallReview3Tests(HomeBase):
         calls2 = json.dumps([{"id": "t2", "type": "function", "function": {"name": "patch", "arguments":
                               json.dumps({"mode": "replace", "path": str(h / "docs/r.md"), "old_string": "a",
                                           "new_string": "b"})}}])
-        con.executemany("INSERT INTO messages (session_id, role, content, tool_calls, timestamp) VALUES (?,?,?,?,?)", [
-            ("p1", "user", "Patch the docs", None, 1.0), ("p1", "assistant", None, calls, 2.0),
-            ("p1", "assistant", None, calls2, 3.0)])
+        ok = json.dumps({"success": True, "files_modified": [str(h / "docs/a.md"), str(h / "docs/b.md"), str(h / "docs/c.md")]})
+        con.executemany("INSERT INTO messages (session_id, role, content, tool_calls, timestamp, tool_call_id, tool_name) "
+                        "VALUES (?,?,?,?,?,?,?)", [
+            ("p1", "user", "Patch the docs", None, 1.0, None, None), ("p1", "assistant", None, calls, 2.0, None, None),
+            ("p1", "tool", ok, None, 2.5, "t1", "patch"),
+            ("p1", "assistant", None, calls2, 3.0, None, None),
+            ("p1", "tool", json.dumps({"success": True}), None, 3.5, "t2", "patch")])
         con.commit()
         con.close()
         d = {x["id"]: x for x in B.recall_digests(self.base, h) if x["tool"] == "hermes"}["hermes:main:p1"]
@@ -10072,16 +10159,18 @@ class RecallMoreTests(HomeBase):
         con.executescript("""
             CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, title TEXT, cwd TEXT, started_at REAL, message_count INTEGER);
             CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, content TEXT,
-                                   tool_calls TEXT, timestamp REAL);
+                                   tool_calls TEXT, timestamp REAL,
+                                   tool_call_id TEXT, tool_name TEXT);
         """)
         con.execute("INSERT INTO sessions VALUES ('s1', 'desktop', NULL, ?, 1796800000.0, 4)", (str(h / "docs"),))
         calls = json.dumps([{"id": "t1", "type": "function", "function": {"name": "write_file", "arguments":
                              json.dumps({"path": str(h / "docs/notes.md"), "content": "x"})}}])
-        con.executemany("INSERT INTO messages (session_id, role, content, tool_calls, timestamp) VALUES (?,?,?,?,?)", [
-            ("s1", "user", "Write the notes for Alpha", None, 1.0),
-            ("s1", "assistant", None, calls, 2.0),
-            ("s1", "tool", "ok", None, 3.0),
-            ("s1", "assistant", "Notes written, PR https://github.com/acme/docs/pull/3", None, 4.0)])
+        con.executemany("INSERT INTO messages (session_id, role, content, tool_calls, timestamp, tool_call_id, tool_name) "
+                        "VALUES (?,?,?,?,?,?,?)", [
+            ("s1", "user", "Write the notes for Alpha", None, 1.0, None, None),
+            ("s1", "assistant", None, calls, 2.0, None, None),
+            ("s1", "tool", '{"bytes_written": 3, "files_modified": []}', None, 3.0, "t1", "write_file"),
+            ("s1", "assistant", "Notes written, PR https://github.com/acme/docs/pull/3", None, 4.0, None, None)])
         con.commit()
         con.close()
         prof = h / ".hermes/profiles/work/state.db"

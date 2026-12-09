@@ -8559,9 +8559,9 @@ def recall_digests(root, home):
 
 
 def hermes_dbs(home, env=None):
-    """Every Hermes state.db once (1.8.13): the main one and each profile's, found under the default home and under
-    HERMES_HOME. When HERMES_HOME names a profile (.../profiles/<name>), the shared root is its parent's parent, so the
-    main db and the other profiles are still found. Duplicates (same resolved path) are dropped."""
+    """Every Hermes state.db once (1.8.13, 1.8.13 review 3): the default home's main and profile dbs, always; and when
+    HERMES_HOME is set, its own tree too. When it names a profile (.../profiles/<name>), the shared root (its parent's
+    parent) is scanned as well. Duplicates (same resolved path) are dropped."""
     env = os.environ if env is None else env
     cands = list(tool_glob(home, ".hermes/state.db")) + list(tool_glob(home, ".hermes/profiles/*/state.db"))
     hh = env.get("HERMES_HOME") or ""
@@ -8570,6 +8570,7 @@ def hermes_dbs(home, env=None):
         if root.parent.name == "profiles":
             root = root.parent.parent
         cands += [root / "state.db"] + sorted(root.glob("profiles/*/state.db"))
+        cands += [pathlib.Path(hh) / "state.db"] + sorted(pathlib.Path(hh).glob("profiles/*/state.db"))
     out, seen = [], set()
     for db in cands:
         try:
@@ -8596,16 +8597,16 @@ def hermes_digest(con, sid, started, title, cwd, n, profile, home):
                                 "ORDER BY timestamp, id", (sid,))
              if isinstance(r[0], str) and r[0].strip() and not SESSION_NOISE.match(r[0])]
     first = texts[0] if texts else ""
-    files = set()
+    calls = {}                                          # tool_call_id -> the paths the call asked for
     for (tc,) in rows("SELECT tool_calls FROM messages WHERE session_id = ? AND tool_calls LIKE '%write_file%' "
                       "OR session_id = ? AND tool_calls LIKE '%\"patch\"%'", (sid, sid)):
         try:
-            calls = json.loads(tc) if isinstance(tc, str) else []
+            items = json.loads(tc) if isinstance(tc, str) else []
         except ValueError:
             continue
-        for c in calls if isinstance(calls, list) else []:
+        for c in items if isinstance(items, list) else []:
             fn = c.get("function") if isinstance(c, dict) and isinstance(c.get("function"), dict) else {}
-            if fn.get("name") not in ("write_file", "patch"):
+            if fn.get("name") not in ("write_file", "patch") or not isinstance(c.get("id"), str):
                 continue
             try:
                 args = json.loads(fn.get("arguments") or "{}")
@@ -8613,12 +8614,35 @@ def hermes_digest(con, sid, started, title, cwd, n, profile, home):
                 continue
             if not isinstance(args, dict):
                 continue
+            req = []
             p = args.get("path")                        # write_file, and patch in replace mode
             if isinstance(p, str) and p.strip():
-                files.add(p.strip())
+                req.append(p.strip())
             body = args.get("patch")                    # patch in patch mode: the file headers of its body
             if fn.get("name") == "patch" and isinstance(body, str):
-                files.update(t.strip() for t in PATCH_FILE.findall(body) if t.strip())
+                req += [t.strip() for t in PATCH_FILE.findall(body) if t.strip()]
+            calls[c["id"]] = req
+    results = dict(rows("SELECT tool_call_id, content FROM messages WHERE session_id = ? AND role = 'tool' "
+                        "AND tool_call_id IS NOT NULL AND tool_name IN ('write_file', 'patch')", (sid,)))
+    files = set()
+    for cid, req in calls.items():
+        if cid not in results:                          # no result: not known to have changed anything
+            continue
+        try:
+            res = json.loads(results[cid]) if isinstance(results[cid], str) else None
+        except ValueError:
+            res = None
+        if not isinstance(res, dict) or res.get("success") is False or res.get("error"):
+            continue                                    # a failed call changed nothing
+        fm = res.get("files_modified")
+        reported = [x.strip() for x in fm if isinstance(x, str) and x.strip()] if isinstance(fm, list) else []
+        if not reported and isinstance(res.get("resolved_path"), str) and res["resolved_path"].strip():
+            reported = [res["resolved_path"].strip()]
+        for t in reported or req:                       # the result's own paths win over the requested ones
+            if os.path.isabs(t) or not cwd.startswith("/"):
+                files.add(t)
+            else:                                       # relative and no absolute path from the result: the session cwd
+                files.add(os.path.normpath(os.path.join(cwd, t)))
     prs = []
     for (c,) in rows("SELECT content FROM messages WHERE session_id = ? AND content LIKE '%/pull/%'", (sid,)):
         for u in PR_URL.findall(c or ""):
@@ -8632,7 +8656,7 @@ def hermes_digest(con, sid, started, title, cwd, n, profile, home):
     paths = sorted({redact(home_rel(p, home)) if os.path.isabs(p) else redact(p) for p in files})
     name = redact(" ".join(str(title or first or "(no title)").split()))[:500]
     return {"id": f"hermes:{profile}:{sid}", "short": recall_short_id(sid), "tool": "hermes",
-            "start": started, "cwd": home_rel(pathlib.Path(cwd), home) if cwd.startswith("/") else cwd,
+            "start": started, "cwd": redact(home_rel(pathlib.Path(cwd), home) if cwd.startswith("/") else cwd),
             "title": name[:80], "asked": redact(_task_title(first or ""))[:500],
             "user_msgs": [" ".join(redact(m).split())[:160] for m in texts[:RECALL_MSGS_KEPT]],
             "user_n": len(texts), "files": paths, "files_n": len(paths), "prs": prs,
@@ -8667,7 +8691,8 @@ def hermes_recall(home, old):
                 mtime = float(st) if isinstance(st, (int, float)) and not isinstance(st, bool) else 0.0
                 key = f"{db}#{sid}"
                 ent = old.get(key)
-                same = isinstance(ent, dict) and ent.get("size") == int(n or 0) and ent.get("mtime") == mtime
+                same = isinstance(ent, dict) and ent.get("size") == int(n or 0) and ent.get("mtime") == mtime \
+                    and ent.get("title") == (title or "")
                 d = ent.get("digest") if same else None
                 if not _recall_valid(d):
                     try:
@@ -8675,7 +8700,7 @@ def hermes_recall(home, old):
                                           profile, home)
                     except (sqlite3.Error, OSError, ValueError, TypeError):
                         continue
-                entries[key] = {"size": int(n or 0), "mtime": mtime, "digest": d}
+                entries[key] = {"size": int(n or 0), "mtime": mtime, "title": title or "", "digest": d}
                 digests.append(d)
         except sqlite3.Error:
             pass
