@@ -7040,7 +7040,7 @@ class Release177Tests(unittest.TestCase):
 
     # -- release
     def test_release_number_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.12")
+        self.assertEqual(B.RELEASE, "1.8.13")
         self.assertIn("## v1.8.4 - 2026-12-03", (REPO / "CHANGELOG.md").read_text())
         self.assertIn("## v1.8.0", (REPO / "CHANGELOG.md").read_text())
 
@@ -8471,7 +8471,7 @@ class NoDupTests(HomeBase):
         return mod
 
     def test_release_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.12")
+        self.assertEqual(B.RELEASE, "1.8.13")
         self.assertIn("## v1.8.5 - 2026-12-06", (REPO / "CHANGELOG.md").read_text())
 
     def test_agents_block_has_one_home_rule_and_one_change_log(self):
@@ -8658,7 +8658,7 @@ class Release187Tests(HomeBase):
         return [(l, t) for l, t in self.rows(d)]
 
     def test_release_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.12")
+        self.assertEqual(B.RELEASE, "1.8.13")
         self.assertIn("## v1.8.7 - 2026-12-06", (REPO / "CHANGELOG.md").read_text())
 
     def test_connect_rules_say_one_fact_one_page_and_facts_first(self):
@@ -9881,3 +9881,199 @@ class RecallReview2Tests(unittest.TestCase):
         self.assertTrue(B._recall_valid(d))
         for bad in (float("inf"), 1e30):
             self.assertFalse(B._recall_valid({**d, "start": bad}))
+
+
+class RecallMoreTests(HomeBase):
+    """1.8.13: the MCP rule line, subagent transcripts, Hermes sessions, the recall-hook (PreToolUse) and its install."""
+
+    def jl(self, path, lines):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(json.dumps(o) for o in lines) + "\n")
+        return path
+
+    def other_session(self, sid="aaaaaaaa-1111-2222-3333-444444444444"):
+        h = self.home
+        (h / "code").mkdir(exist_ok=True)
+        ts = "2026-12-08T10:00:00Z"
+        f = h / f".claude/projects/-code/{sid}.jsonl"
+        self.jl(f, [
+            {"type": "user", "cwd": str(h / "code"), "message": {"role": "user", "content": "Fix the pricing page"}, "timestamp": ts},
+            {"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": str(h / "code/pricing.md")}}]}},
+            {"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "e1", "content": "ok"}]}},
+            {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Pricing page fixed"}]}},
+        ])
+        return f
+
+    def hook_input(self, sid, fp="pricing.md", tool="Edit", tpath=""):
+        return json.dumps({"session_id": sid, "transcript_path": tpath, "cwd": str(self.home / "code"),
+                           "tool_name": tool, "tool_input": {"file_path": str(self.home / "code" / fp)}})
+
+    def test_mcp_text_has_the_recall_tool_and_rule(self):
+        text = B.MCP_BEHAVIOUR
+        tools = [l for l in text.splitlines() if l.startswith("Tools:")][0]
+        self.assertIn("recall", tools.split(", "))
+        self.assertIn("Past sessions (what was asked, changed, how it ended; who changed a file): `recall`, "
+                      "before asking the user to repeat.", text)
+
+    def test_subagent_transcripts_are_recall_only_and_labelled(self):
+        parent = "bbbbbbbb-1111-2222-3333-444444444444"
+        sub = self.home / f".claude/projects/-code/{parent}/subagents/agent-cafe1234abcd.jsonl"
+        self.jl(sub, [
+            {"type": "user", "cwd": str(self.home / "code"), "message": {"role": "user", "content": "Brief: update the docs"}},
+            {"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "s1", "name": "Write", "input": {"file_path": str(self.home / "code/docs.md")}}]}},
+            {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "s1", "content": "ok"}]}},
+            {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Docs updated"}]}},
+        ])
+        digests = B.recall_digests(self.base, self.home)
+        subs = [d for d in digests if d["tool"] == B.RECALL_SUB]
+        self.assertEqual(len(subs), 1)
+        self.assertEqual(subs[0]["parent"], parent)
+        self.assertEqual(subs[0]["short"], "cafe1234")
+        text, found = B.recall_text(self.base, self.home, no_sub=False)
+        self.assertIn("claude-code-sub | cafe1234", text)
+        text, found = B.recall_text(self.base, self.home, no_sub=True)
+        self.assertNotIn("claude-code-sub", text)
+        r = self.hb("recall", "--id", "cafe1234")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"parent: {parent}", r.stdout)
+        self.assertIn("Brief (the parent agent's first message", r.stdout)
+        self.assertNotIn("Your messages", r.stdout)
+        r = self.hb("recall", "--limit", "5", "--no-sub")
+        self.assertNotIn("claude-code-sub", r.stdout)
+        self.assertEqual(self.hb("recall", "--no-sub", "--id", "cafe1234").returncode, 1)
+        self.assertEqual(self.hb("recall", "--bogus").returncode, 1)
+
+    def test_hermes_sessions_come_from_state_db(self):
+        h = self.home
+        db = h / ".hermes/state.db"
+        db.parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(db)
+        con.executescript("""
+            CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, title TEXT, cwd TEXT, started_at REAL, message_count INTEGER);
+            CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, content TEXT,
+                                   tool_calls TEXT, timestamp REAL);
+        """)
+        con.execute("INSERT INTO sessions VALUES ('s1', 'desktop', NULL, ?, 1796800000.0, 4)", (str(h / "docs"),))
+        calls = json.dumps([{"id": "t1", "type": "function", "function": {"name": "write_file", "arguments":
+                             json.dumps({"path": str(h / "docs/notes.md"), "content": "x"})}}])
+        con.executemany("INSERT INTO messages (session_id, role, content, tool_calls, timestamp) VALUES (?,?,?,?,?)", [
+            ("s1", "user", "Write the notes for Alpha", None, 1.0),
+            ("s1", "assistant", None, calls, 2.0),
+            ("s1", "tool", "ok", None, 3.0),
+            ("s1", "assistant", "Notes written, PR https://github.com/acme/docs/pull/3", None, 4.0)])
+        con.commit()
+        con.close()
+        prof = h / ".hermes/profiles/work/state.db"
+        prof.parent.mkdir(parents=True)
+        con = sqlite3.connect(prof)
+        con.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, started_at REAL)")
+        con.execute("INSERT INTO sessions VALUES ('w1', 'cli', 1796800100.0)")
+        con.commit()
+        con.close()
+        digests = [d for d in B.recall_digests(self.base, h) if d["tool"] == "hermes"]
+        by_id = {d["id"]: d for d in digests}
+        self.assertIn("hermes:main:s1", by_id)
+        d = by_id["hermes:main:s1"]
+        self.assertEqual(d["asked"], "Write the notes for Alpha")
+        self.assertEqual(d["user_n"], 1)
+        self.assertEqual(d["size_kb"], 4)
+        self.assertEqual(d["files"], ["~/docs/notes.md"])
+        self.assertEqual(d["prs"], ["https://github.com/acme/docs/pull/3"])
+        self.assertIn("Notes written", d["end"])
+        self.assertIn("hermes:work:w1", by_id)                  # a profile without messages or columns still works
+        self.assertEqual(by_id["hermes:work:w1"]["files"], [])
+        r = self.hb("recall", "Alpha")
+        self.assertIn("hermes | s1", r.stdout)
+        self.assertIn("4 messages", self.hb("recall", "--id", "s1").stdout)
+
+    def test_v2_cache_is_rebuilt_once(self):
+        self.other_session()
+        cache = self.base / ".brain/recall.json"
+        cache.parent.mkdir(exist_ok=True)
+        cache.write_text(json.dumps({"v": 2, "files": {"x": {"size": 1, "mtime": 1, "digest": {}}}}))
+        with mock.patch.object(B, "session_digest", wraps=B.session_digest) as spy:
+            B.recall_digests(self.base, self.home)
+        self.assertGreaterEqual(spy.call_count, 1)
+        data = json.loads(cache.read_text())
+        self.assertEqual(data["v"], 3)
+        self.assertNotIn("x", data["files"])
+
+    def test_hook_adds_other_sessions_change_once_and_never_blocks(self):
+        f = self.other_session()
+        B.recall_digests(self.base, self.home)                    # the cache, built by recall
+        raw = self.hook_input("cccccccc-0000-0000-0000-000000000000", tpath=str(self.home / "x.jsonl"))
+        out = B.recall_hook(self.base, raw, self.home)
+        self.assertIsNotNone(out)
+        ctx = json.loads(out)["hookSpecificOutput"]
+        self.assertEqual(json.loads(out)["hookSpecificOutput"]["hookEventName"], "PreToolUse")
+        self.assertNotIn("permissionDecision", json.loads(out)["hookSpecificOutput"])
+        lines = ctx["additionalContext"].splitlines()
+        self.assertLessEqual(len(lines), 3)
+        self.assertIn("aaaaaaaa", lines[0])
+        self.assertIn("Fix the pricing page", lines[0])
+        self.assertEqual(lines[-1], "details: brain.py recall --id aaaaaaaa")
+        self.assertIsNone(B.recall_hook(self.base, raw, self.home), "the second time: nothing")
+        # the same session never sees its own edits
+        own = self.hook_input("aaaaaaaa-1111-2222-3333-444444444444", tpath=str(f))
+        self.assertIsNone(B.recall_hook(self.base, own, self.home))
+        # a file nobody else changed: nothing
+        other = json.dumps({"session_id": "dddd", "cwd": str(self.home / "code"), "tool_name": "Write",
+                            "tool_input": {"file_path": str(self.home / "code/else.md")}})
+        self.assertIsNone(B.recall_hook(self.base, other, self.home))
+        # the tool does not matter beyond the four edit tools
+        self.assertIsNone(B.recall_hook(self.base, self.hook_input("eeee", tool="Bash"), self.home))
+
+    def test_hook_reads_only_the_cache_and_fails_open(self):
+        f = self.other_session()
+        B.recall_digests(self.base, self.home)
+        f.unlink()                                                  # the transcript is gone: the cache still answers
+        raw = self.hook_input("ffff")
+        self.assertIn("aaaaaaaa", B.recall_hook(self.base, raw, self.home))
+        fresh = self.tmp / "nocache"
+        fresh.mkdir()
+        self.assertIsNone(B.recall_hook(fresh, raw, self.home), "missing cache: silent")
+        (self.base / ".brain/recall.json").write_text("{broken")
+        self.assertIsNone(B.recall_hook(self.base, self.hook_input("gggg"), self.home), "corrupt cache: silent")
+        for junk in ("{not json", "[]", "", json.dumps({"tool_name": "Edit", "tool_input": "x"})):
+            self.assertIsNone(B.recall_hook(self.base, junk, self.home))
+        for inp in ("{not json", ""):
+            r = run(self.base / "tools" / "brain.py", "recall-hook", "--base", str(self.base), inp=inp,
+                    env={"HOME": str(self.home)})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout, "")
+        r = run(self.base / "tools" / "brain.py", "recall-hook", "--root", str(self.tmp / "missing"),
+                inp=self.hook_input("hhhh"), env={"HOME": str(self.home)})
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+
+    def test_hook_command_runs_in_a_shell_and_prints_context(self):
+        self.other_session()
+        B.recall_digests(self.base, self.home)
+        cmd = B.recall_hook_cmd(self.base)
+        p = subprocess.run(["sh", "-c", cmd], input=self.hook_input("iiii"), capture_output=True, text=True,
+                           env=test_env(HOME=str(self.home), PATH=os.environ["PATH"]))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("aaaaaaaa", json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"])
+
+    def test_connect_installs_the_hook_once_and_disconnect_removes_it(self):
+        self.write(self.home, ".claude.json", "{}\n")
+        self.write(self.home, ".claude/settings.json", '{"model": "x"}')
+        self.hb("connect", "--base", str(self.base))
+        self.hb("connect", "--base", str(self.base))                 # re-connect: no duplicate
+        s = json.loads((self.home / ".claude/settings.json").read_text())
+        pre = s["hooks"]["PreToolUse"]
+        self.assertEqual(len(pre), 1)
+        self.assertEqual(pre[0]["matcher"], B.RECALL_HOOK_MATCH)
+        self.assertEqual(len(pre[0]["hooks"]), 1)
+        self.assertIn("recall-hook", pre[0]["hooks"][0]["command"])
+        self.hb("disconnect", "--base", str(self.base))
+        left = self.home / ".claude/settings.json"
+        if left.exists():
+            self.assertNotIn("recall-hook", left.read_text())
+
+    def test_recall_cli_runs_with_subagents_and_file_mode(self):
+        self.other_session()
+        self.assertEqual(self.hb("recall", "--limit", "3").returncode, 0)
+        self.assertEqual(self.hb("recall", "--file", str(self.home / "code/pricing.md")).returncode, 0)
