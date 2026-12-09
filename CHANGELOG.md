@@ -8,10 +8,12 @@ Changes to the skeleton structure and tools (not to anyone's content).
   labelled `claude-code-sub`, show their parent session, and their first message is shown as the brief. `--no-sub`
   hides them.
 - `recall` reads Hermes sessions from its `state.db` (read-only): the asked text, the files written by its
-  `write_file` and `patch` calls, the PRs and the last message. Hermes ids look like `hermes:<profile>:<session>`.
-- New hook `brain.py recall-hook`: before Claude Code edits a file, it adds up to two lines about other sessions that
-  changed that file (newest first) and a `details:` line. It reads the recall cache only, shows each session and file
-  once, never blocks and never fails. `connect` installs it on the PreToolUse event (Edit, Write, MultiEdit,
+  `write_file` and `patch` calls (a patch-mode body's file headers too), the PRs and the last message. A Hermes
+  profile home (HERMES_HOME pointing at a profile) still finds the main db and every profile's db, each once. Hermes ids look like `hermes:<profile>:<session>`.
+- New hook `brain.py recall-hook`: before Claude Code edits a file, it adds one line with the date, tool, short id and
+  file count of other sessions that changed that file, plus a `details:` line for `recall --id`. It never shows past
+  session text (titles, summaries), reads the recall cache only, shows each session and file once, never blocks and
+  never fails. `connect` installs it on the PreToolUse event (Edit, Write, MultiEdit,
   NotebookEdit); disconnect removes it.
 - The daily sessions page refresh also refreshes the recall cache.
 - The MCP behaviour text names `recall` in its Tools line and has one rule line for past sessions.
