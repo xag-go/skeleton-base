@@ -9881,3 +9881,30 @@ class RecallReview2Tests(unittest.TestCase):
         self.assertTrue(B._recall_valid(d))
         for bad in (float("inf"), 1e30):
             self.assertFalse(B._recall_valid({**d, "start": bad}))
+
+
+class CodexSkillsTwiceTests(HomeBase):
+    """Codex reads $CODEX_HOME/skills and ~/.agents/skills. doctor and the watcher report (never delete)
+    anything besides .system in Codex's folder, and a skill name in both places."""
+
+    def test_doctor_and_watch_report_a_skill_codex_sees_twice(self):
+        self.write(self.home, ".agents/skills/grill-me/SKILL.md", "---\nname: grill-me\n---\n")
+        self.write(self.home, ".codex/skills/.system/skill-creator/SKILL.md", "---\nname: skill-creator\n---\n")
+        out = self.ok("doctor", "--base", str(self.base)).stdout
+        self.assertNotIn("Codex reads both", out)                                  # only .system: clean
+        self.assertNotIn("in both", out)
+        self.write(self.home, ".codex/skills/grill-me/SKILL.md", "---\nname: grill-me\n---\n")
+        self.write(self.home, ".agents/skills/skill-creator/SKILL.md", "---\nname: skill-creator\n---\n")
+        snap = tree(self.home)
+        out = self.ok("doctor", "--base", str(self.base)).stdout
+        self.assertRegex(out, r"WARN\s+Codex: ~/\.codex/skills holds grill-me besides \.system")
+        self.assertRegex(out, r"WARN\s+Codex: skill\(s\) in both ~/\.codex/skills and ~/\.agents/skills: "
+                              r"grill-me, skill-creator")
+        r = self.ok("watch", "--once", "--no-commit", "--no-connect")
+        self.assertIn("grill-me, skill-creator", json.loads(r.stdout.strip().splitlines()[-1])["codex-skills"])
+        self.assertEqual(tree(self.home), snap)                                    # report only: nothing deleted
+
+    def test_no_report_without_shared_skills(self):
+        self.write(self.home, ".codex/skills/grill-me/SKILL.md", "---\nname: grill-me\n---\n")
+        out = self.ok("doctor", "--base", str(self.base)).stdout
+        self.assertNotIn("Codex reads both", out)
