@@ -23,6 +23,9 @@ Changes to the skeleton structure and tools (not to anyone's content).
   $CODEX_HOME/skills on every run).
 - `connect` and the watcher fill in engines variables from engines.json that their own environment lacks (except a
   pre-set tool now at its usual home place), so a watcher started before an env change decides like a new shell.
+- `doctor` and the watcher warn (report only, never delete) when Codex's own skills folder ($CODEX_HOME/skills or
+  engines/codex/skills) holds anything besides `.system` while `~/.agents/skills` holds skills, or when one skill name
+  is in both places (Codex reads both and would list it twice). The watch output key is `codex-skills`.
 
 ## v1.8.12 - 2026-12-09
 

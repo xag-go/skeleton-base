@@ -8936,6 +8936,12 @@ def watch_once(base, commit=True, connect=True):
             hot_block(base)
     except OSError as e:
         out["error"] = f"weekly: {e}"
+    try:                                                  # report (never delete) a skill Codex sees twice
+        twice = [t for _, t in codex_skills_rows(base, home_dir())]
+        if twice:
+            out["codex-skills"] = "; ".join(twice)
+    except OSError as e:
+        out["error"] = f"codex skills: {e}"
     try:
         gone = prune_backups(base)                        # once a day: old backups go (1.7.4)
         if gone:
@@ -13572,6 +13578,50 @@ def link_rows(base, home):
     return rows
 
 
+CODEX_OWN_SKILLS = ".system"                # Codex's own skills in $CODEX_HOME/skills (it ships and updates them)
+
+
+def skill_names(d):
+    """Skill folder names in d (a folder with a SKILL.md, also through a link); .system's skills count too."""
+    out = set()
+    if not d.is_dir():
+        return out
+    for e in d.iterdir():
+        if e.name == CODEX_OWN_SKILLS and e.is_dir():
+            out |= {x.name for x in e.iterdir() if (x / "SKILL.md").is_file()}
+        elif (e / "SKILL.md").is_file():
+            out.add(e.name)
+    return out
+
+
+def codex_skills_rows(base, home):
+    """Codex reads $CODEX_HOME/skills AND ~/.agents/skills, so a skill in both is listed twice. While
+    ~/.agents/skills holds skills, $CODEX_HOME/skills must hold only Codex's own .system. Report only, never delete:
+    WARN for anything else there, and for each name in both places. The Codex dir is found from CODEX_HOME and from
+    the base's engines/codex (a watcher started without the variable still sees it)."""
+    shared = pathlib.Path(home) / SKILLS_DIR
+    if not skill_names(shared):
+        return []
+    root, _ = tool_root(".codex", home)
+    dirs = {}
+    for d in (root / "skills", pathlib.Path(base) / "engines" / "codex" / "skills"):
+        if d.is_dir():
+            dirs.setdefault(os.path.realpath(d), d)
+    rows, both = [], skill_names(shared)
+    for d in dirs.values():
+        extra = sorted(e.name for e in d.iterdir() if e.name != CODEX_OWN_SKILLS)
+        if extra:
+            rows.append(("WARN", f"Codex: {home_rel(d, home)} holds {', '.join(extra[:8])}"
+                                 f"{f' (+{len(extra) - 8} more)' if len(extra) > 8 else ''} besides .system while "
+                                 f"~/{SKILLS_DIR} holds skills: Codex reads both -> move them out (only .system stays)"))
+        twice = sorted(skill_names(d) & both)
+        if twice:
+            rows.append(("WARN", f"Codex: skill(s) in both {home_rel(d, home)} and ~/{SKILLS_DIR}: "
+                                 f"{', '.join(twice[:8])}{f' (+{len(twice) - 8} more)' if len(twice) > 8 else ''}"
+                                 " -> Codex lists each twice; keep one copy"))
+    return rows
+
+
 def doctor(base, strict=False):
     base, home = pathlib.Path(base).resolve(), home_dir()
     rows = []                                          # (level, text)
@@ -13677,6 +13727,7 @@ def doctor(base, strict=False):
     rows += outside_scan(base, home, {k for k, d in tool_dirs(home, base) if any(ai_signals(d))} |
                          {home_rel(x, home).removeprefix("~/") for x in mirrors})
     rows += leftover_rows(base, home)
+    rows += codex_skills_rows(base, home)               # a skill Codex would list twice
     rows += doctor_git(base)
     rows += doctor_projects(base)
     rows += doctor_repos(base)                         # 1.7.7: branch, behind, local-only commits, no remote, no git
