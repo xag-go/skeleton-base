@@ -33,7 +33,7 @@ Daily use (run inside a base, or pass --root DIR)
   dashboard                    write wiki/dashboard.md and its .base views (watch does it daily)
   ingest --baseline RAWDIR     mark the raw files of an old folder (e.g. raw/old-wiki) as known: lint stops warning
   lint                         check the wiki, board, maps and skills (exit 2 on problems); also runs the
-                               commands in .brain/layout.json `lint_checks` (1.8.14, see lint_checks)
+                               commands in .brain/layout.json `lint_checks` (1.8.15, see lint_checks)
   index                        rebuild the page list in wiki/index.md
   map [--force]                draw the base as a mind map: maps/brain.canvas (Obsidian) and
                                maps/brain.html (any browser, offline); init runs it once
@@ -224,7 +224,7 @@ import time
 import urllib.parse
 
 VERSION = "3"
-RELEASE = "1.8.14"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
+RELEASE = "1.8.15"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
 SRC = pathlib.Path(__file__).resolve().parent.parent          # the skeleton this script came with
 START = f"<!-- base-folder:start v{VERSION} -->"
 END = "<!-- base-folder:end -->"
@@ -1767,7 +1767,7 @@ def summary_missing(root, texts=None):
 
 
 def lint_checks(root):
-    """1.8.14: the base's own checks, from .brain/layout.json {"lint_checks": ["cmd ...", ...]}. Each command runs
+    """1.8.15: the base's own checks, from .brain/layout.json {"lint_checks": ["cmd ...", ...]}. Each command runs
     with shlex.split (no shell) in the base root, 120 s at most. Exit 0 adds nothing. A non-zero exit gives one error
     per non-empty output line (or `lint_checks: <cmd>: exit N` when it printed nothing); a command that cannot start,
     times out or is not a valid string gives one error naming it. A missing key, bad JSON or a non-list adds nothing."""
@@ -1993,7 +1993,7 @@ def lint(root):
 
     warns += duplicate_facts(root, texts)
     warns += [t for l, t in structure_rows(root) if l == "WARN"]       # 1.8.7: guards (INFO rows are doctor-only)
-    errs += lint_checks(root)                                           # 1.8.14: the base's own checks
+    errs += lint_checks(root)                                           # 1.8.15: the base's own checks
     for w in warns:
         print("warning:", w, file=sys.stderr)
     for e in errs:
@@ -6716,7 +6716,7 @@ class Connector:
         return False
 
     def skill_texts(self, root=SKILLS_DIR, base=True):
-        """The generated files for one skills folder: base-home's SKILL.md (with a connect note). 1.8.14: the base's
+        """The generated files for one skills folder: base-home's SKILL.md (with a connect note). 1.8.15: the base's
         own skill folders are not copied here: skill_links links each one. base-home is not generated when
         BASE/skills/base-home exists (it is linked like the others). base=False (the tool reads the base's skills/
         itself: Hermes external_dirs): base-home is written there as before."""
@@ -6731,7 +6731,7 @@ class Connector:
             "knowledge.\n---\n" + note + "\n" + pointer_body(self.base) + "\n")}
 
     def skill_links(self, root):
-        """1.8.14: {root/NAME: BASE/skills/NAME} for each base skill folder (one with a SKILL.md): connect links them."""
+        """1.8.15: {root/NAME: BASE/skills/NAME} for each base skill folder (one with a SKILL.md): connect links them."""
         return {f"{root}/{sk.parent.name}": sk.parent for sk in sorted((self.base / "skills").glob("*/SKILL.md"))}
 
     def link_skills(self, rec):
@@ -6897,7 +6897,7 @@ class Connector:
         return False
 
     def install_skills(self, rec, roots, shared=()):
-        """1.8.14: the base's skills are LINKED, not copied: root/NAME is a symlink to BASE/skills/NAME (see
+        """1.8.15: the base's skills are LINKED, not copied: root/NAME is a symlink to BASE/skills/NAME (see
         link_base_skills). The generated base-home text is written as before. shared: skills folders whose tool
         reads the base's skills/ itself (external_dirs): base-home only there, no links.
         A copy connect put there before is archived by the 'gone' step below."""
@@ -6939,7 +6939,7 @@ class Connector:
             store[r] = t
 
     def link_base_skills(self, rec, store, links):
-        """1.8.14: root/NAME becomes a symlink (absolute target) to BASE/skills/NAME. Missing: linked. A link into
+        """1.8.15: root/NAME becomes a symlink (absolute target) to BASE/skills/NAME. Missing: linked. A link into
         BASE/skills (connect's or yours): left as it is, never written through. A real folder whose every file is
         connect's own unchanged copy (its record in store with the same sha, or skill_ours): the copies are archived,
         their records dropped, then the folder is linked. Anything else in it: kept and said, not linked. A link
@@ -7524,7 +7524,7 @@ class Connector:
                     p.unlink(); self.log.append(f"removed {tool_tilde(r)}")
             elif p.exists():
                 self.log.append(f"kept {tool_tilde(r)} (changed since connect)")
-        for r in rec.get("skill_links", []):            # 1.8.14: connect's links to the base's skills
+        for r in rec.get("skill_links", []):            # 1.8.15: connect's links to the base's skills
             p = self.home / r
             if p.is_symlink() and in_dir(p, self.base / "skills"):
                 p.unlink(); self.log.append(f"removed {tool_tilde(r)} (link to the base's skill)")
@@ -7541,7 +7541,7 @@ class Connector:
                 (self.base / ENGINES_REG).unlink()
             write_env_files(self.base, reg, self.home, self.log)
         self.unadopt_auto()
-        dirs |= set(rec.get("skill_link_dirs", []))            # 1.8.14: the folders connect made for the links
+        dirs |= set(rec.get("skill_link_dirs", []))            # 1.8.15: the folders connect made for the links
         for d in sorted(dirs, key=lambda x: -x.count("/")):
             d = self.home / d
             if d.is_dir() and not d.is_symlink() and not any(d.iterdir()):
