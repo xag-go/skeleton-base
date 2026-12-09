@@ -9905,7 +9905,6 @@ class RecallReview2Tests(unittest.TestCase):
             self.assertFalse(B._recall_valid({**d, "start": bad}))
 
 
-<<<<<<< HEAD
 class RecallReview3Tests(HomeBase):
     """1.8.13 review (Codex): structured notice only, Hermes patch mode and profile roots, a bounded hook lock."""
 
@@ -10200,7 +10199,8 @@ class RecallMoreTests(HomeBase):
         self.other_session()
         self.assertEqual(self.hb("recall", "--limit", "3").returncode, 0)
         self.assertEqual(self.hb("recall", "--file", str(self.home / "code/pricing.md")).returncode, 0)
-=======
+
+
 class CodexSkillsTwiceTests(HomeBase):
     """Codex reads $CODEX_HOME/skills and ~/.agents/skills. doctor and the watcher report (never delete)
     anything besides .system in Codex's folder, and a skill name in both places."""
@@ -10226,4 +10226,3 @@ class CodexSkillsTwiceTests(HomeBase):
         self.write(self.home, ".codex/skills/grill-me/SKILL.md", "---\nname: grill-me\n---\n")
         out = self.ok("doctor", "--base", str(self.base)).stdout
         self.assertNotIn("Codex reads both", out)
->>>>>>> 5bdad199989c30c353bf99d2590ed9fa66f91294
