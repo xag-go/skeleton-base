@@ -7153,6 +7153,18 @@ class Release177Tests(unittest.TestCase):
         self.assertTrue(B.products_page(self.base))
         page = (self.base / "wiki" / "products.md").read_text()
         self.assertIn("| frugal-bridge | 2.65 | `unversioned-local-copy` |", page)
+        # a kit's own release in .kits.json (Frugal-Bridge 2.66 writes it) wins; the installer's record is the fallback
+        k = json.loads((self.base / ".kits.json").read_text())
+        k.setdefault("kits", {})["frugal-bridge"] = {"version": "6", "release": "2.66", "installed": "2026-12-10"}
+        self.w(".kits.json", json.dumps(k, indent=2) + "\n")
+        self.assertTrue(B.products_page(self.base))
+        self.assertIn("| frugal-bridge | 2.66 | `unversioned-local-copy` | 2026-12-10 |",
+                      (self.base / "wiki" / "products.md").read_text())
+        del k["kits"]["frugal-bridge"]["release"]
+        self.w(".kits.json", json.dumps(k, indent=2) + "\n")
+        self.assertTrue(B.products_page(self.base))
+        page = (self.base / "wiki" / "products.md").read_text()
+        self.assertIn("| frugal-bridge | 2.65 | `unversioned-local-copy` |", page)
         self.assertIn("| the-mothership | 9.9.1 |", page)
         self.assertIn("`projects/skeleton-base`", page)
         self.assertIn("tools/brain.py", page)
