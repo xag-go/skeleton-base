@@ -224,6 +224,25 @@ import sys
 import time
 import urllib.parse
 
+
+if sys.version_info < (3, 14):
+    # Python 3.14 made Path.exists()/is_dir()/is_file()/is_symlink() return False on ANY OSError. This tool is written
+    # for that; on 3.12/3.13 a path under a folder we may not read (a pinned guard, mode 000) raised PermissionError
+    # and stopped doctor. Same behaviour on every Python we support:
+    def _quiet(method):
+        def f(self, *a, **k):
+            try:
+                return method(self, *a, **k)
+            except OSError:
+                return False
+        f.__name__, f.__doc__ = method.__name__, method.__doc__
+        return f
+
+    for _n in ("exists", "is_dir", "is_file", "is_symlink", "is_mount", "is_socket", "is_fifo", "is_block_device",
+               "is_char_device"):
+        setattr(pathlib.Path, _n, _quiet(getattr(pathlib.Path, _n)))
+    del _n
+
 VERSION = "3"
 RELEASE = "1.8.18"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
 SRC = pathlib.Path(__file__).resolve().parent.parent          # the skeleton this script came with
@@ -13971,13 +13990,6 @@ def codex_skills_rows(base, home):
 
 
 
-def exists_quiet(p):
-    """Path.exists() that is False on any OSError, as on Python 3.14. On 3.12/3.13 a folder we may not read (a
-    pinned guard, mode 000) raises PermissionError and stopped doctor."""
-    try:
-        return p.exists()
-    except OSError:
-        return False
 
 def doctor(base, strict=False):
     base, home = pathlib.Path(base).resolve(), home_dir()
@@ -14071,13 +14083,13 @@ def doctor(base, strict=False):
         if not t.is_dir() or t.is_symlink() or t.name in allow or t.name in known or in_dir(t, base):
             continue
         subs = [t]
-        if not exists_quiet(t / ".git"):
+        if not (t / ".git").exists():
             try:
                 subs += sorted(x for x in t.iterdir() if x.is_dir() and not x.is_symlink())
             except OSError:
                 pass
         for d in subs:
-            if exists_quiet(d / ".git") and not in_dir(d, base):
+            if (d / ".git").exists() and not in_dir(d, base):
                 kind = "worktree" if (d / ".git").is_file() else "repo"
                 rows.append(("OUTSIDE", f"code {kind} {home_rel(d, home)} -> brain.py projects move "
                                         f"{home_rel(d, home)}"))

@@ -7888,6 +7888,17 @@ class PinSurvivesTests(ToolHome):
         self.assertNotEqual(r.returncode, 0)
         self.assertGuards()
 
+    def test_doctor_survives_a_home_link_into_a_folder_it_may_not_read(self):
+        locked = self.home / "locked-dir"
+        locked.mkdir()
+        (self.home / "link-in").symlink_to(locked / "inner")
+        locked.chmod(0)
+        try:
+            r = self.hb("doctor", "--base", str(self.base), env={"CLAUDE_CONFIG_DIR": str(self.cl)})
+        finally:
+            locked.chmod(0o755)
+        self.assertNotIn("Traceback", r.stderr)
+
     def test_runtime_folder_is_not_a_vault_candidate(self):
         self.write(self.cl, "remote/run/abc123/daemon.token", "not-a-real-token\n")
         self.write(self.cl, "remote/keep/daemon.token", "not-a-real-token\n")
