@@ -13970,6 +13970,15 @@ def codex_skills_rows(base, home):
     return rows
 
 
+
+def exists_quiet(p):
+    """Path.exists() that is False on any OSError, as on Python 3.14. On 3.12/3.13 a folder we may not read (a
+    pinned guard, mode 000) raises PermissionError and stopped doctor."""
+    try:
+        return p.exists()
+    except OSError:
+        return False
+
 def doctor(base, strict=False):
     base, home = pathlib.Path(base).resolve(), home_dir()
     rows = []                                          # (level, text)
@@ -14062,13 +14071,13 @@ def doctor(base, strict=False):
         if not t.is_dir() or t.is_symlink() or t.name in allow or t.name in known or in_dir(t, base):
             continue
         subs = [t]
-        if not (t / ".git").exists():
+        if not exists_quiet(t / ".git"):
             try:
                 subs += sorted(x for x in t.iterdir() if x.is_dir() and not x.is_symlink())
             except OSError:
                 pass
         for d in subs:
-            if (d / ".git").exists() and not in_dir(d, base):
+            if exists_quiet(d / ".git") and not in_dir(d, base):
                 kind = "worktree" if (d / ".git").is_file() else "repo"
                 rows.append(("OUTSIDE", f"code {kind} {home_rel(d, home)} -> brain.py projects move "
                                         f"{home_rel(d, home)}"))
