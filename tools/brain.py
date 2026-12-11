@@ -11521,6 +11521,75 @@ def _revault_dir(src, dst):
     return "done"
 
 
+GATE_FAKE_MAX = 64 * 1024                         # is_gate_fake reads at most this much; bigger is never a fake
+GATE_FAKE_KEYS = {"OPENAI_API_KEY", "auth_mode", "tokens", "last_refresh"}       # codex auth.json, as the gate writes it
+GATE_FAKE_TOKEN_KEYS = {"id_token", "access_token", "refresh_token", "account_id"}
+GATE_REFRESH_RX = re.compile(r"vgrt\.[A-Za-z0-9_-]{12}\.[0-9]{9,11}\.[A-Za-z0-9_-]{43}")   # vault_gate/oauth.py
+                                                    # fake_refresh: id.issued.mac (only the gate can check the mac)
+
+
+def _no_dup_keys(pairs):
+    keys = [k for k, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise ValueError("duplicate key")            # an earlier value of a key must never hide behind a later one
+    return dict(pairs)
+
+
+def _gate_fake_json(data):
+    """A codex auth.json written by the vault-gate switch: only the known keys; access_token and id_token end with
+    ".fake"; refresh_token is the gate's own signed token ("vgrt.") or a ".fake"; no API key."""
+    if not isinstance(data, dict) or not set(data) <= GATE_FAKE_KEYS or not isinstance(data.get("tokens"), dict):
+        return False
+    toks = data["tokens"]
+    if not set(toks) <= GATE_FAKE_TOKEN_KEYS or data.get("OPENAI_API_KEY") not in (None, ""):
+        return False
+    if not all(isinstance(toks.get(k), str) and toks[k].endswith(".fake") for k in ("access_token", "id_token")):
+        return False
+    if not all(v is None or isinstance(v, str) and len(v) <= 64              # plain labels, never a hidden secret
+               for v in (data.get("auth_mode"), data.get("last_refresh"), toks.get("account_id"))):
+        return False
+    rt = toks.get("refresh_token")
+    return rt in (None, "") or isinstance(rt, str) and (bool(GATE_REFRESH_RX.fullmatch(rt)) or rt.endswith(".fake"))
+
+
+def is_gate_fake(path):
+    """True only when the CONTENT of PATH is a vault-gate fake: a regular file (not a link, opened without following
+    one), at most 64 KiB. JSON: a codex auth.json as the gate writes it (_gate_fake_json). Any other text: every
+    non-empty value (after "=", or the whole line; an inline " #" comment does not count) contains "FAKE". Registry
+    metadata (fake=true) is not enough. Never prints or returns the content."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > GATE_FAKE_MAX:
+            return False
+        raw = os.read(fd, GATE_FAKE_MAX + 1)
+        text = raw.decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    finally:
+        os.close(fd)
+    if len(raw) > GATE_FAKE_MAX:
+        return False
+    try:
+        return _gate_fake_json(json.loads(text, object_pairs_hook=_no_dup_keys))
+    except RecursionError:
+        return False                                  # too deep to judge: never a fake
+    except ValueError:
+        if text.lstrip("\ufeff \t\r\n")[:1] in ("{", "[") or text.startswith("\ufeff"):
+            return False                              # JSON-looking but not valid JSON: never a fake
+    vals = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        v = line.split("=", 1)[1] if "=" in line else line
+        vals.append(re.split(r"\s#", v, 1)[0].strip())
+    return bool(vals) and all("FAKE" in v for v in vals)
+
+
 def revault(base, name=None, dry=False):
     """For every vaulted path (the vault registry) that a tool replaced with a real file or folder: put the new
     bytes in the vault and the link back. Cheap when nothing changed: one lstat per recorded path. NAME limits it to
@@ -11540,7 +11609,11 @@ def revault(base, name=None, dry=False):
         if stat.S_ISLNK(st.st_mode) or not isinstance(v, str) or not v:
             continue
         if e.get("fake"):                                 # a vault-gate switch put a FAKE here on purpose (the real
-            continue                                      # secret is in the gate): never copy it over the vault
+            if is_gate_fake(p):                           # secret is in the gate): never copy it over the vault
+                continue
+            log.append(f"REAL value at fake=true path {rel}: a login wrote over the gate fake; move it out and rotate "
+                       "(not re-vaulted)")
+            continue
         isdir, dst = e.get("kind") == "dir", pathlib.Path(v)
         if not (stat.S_ISDIR(st.st_mode) if isdir else stat.S_ISREG(st.st_mode)):
             log.append(f"skipped {rel}: it is not a {'folder' if isdir else 'file'} now (left as it is)")
@@ -11639,7 +11712,7 @@ def vault_found(base):
                 out += [(top, p) for p in vault_secrets(c)]
             elif c.is_file() and vault_secret_name(c.name):
                 out.append((top, c))
-    fake = {k for k, v in vault_entries(base).items() if v.get("fake")}   # gate fakes on purpose: not secrets
+    fake = {k for k, v in vault_entries(base).items() if v.get("fake") and is_gate_fake(base / k)}   # gate fakes only
     return [(t, p) for t, p in out if p.relative_to(base).as_posix() not in fake]
 
 
@@ -11687,9 +11760,20 @@ def vault_rows(base):
     """[(level, text)] for doctor: real secret files under engines/ and data/, broken links, the count."""
     base, rows = pathlib.Path(base).resolve(), []
     entries = vault_entries(base)
-    for top, p in vault_found(base):
+    found = vault_found(base)
+    seen = {p.relative_to(base).as_posix() for _, p in found}
+    for rel, e in sorted(entries.items()):              # a fake=true path anywhere (apps/ too): real content = ERROR
+        q = base / rel
+        if e.get("fake") and rel not in seen and os.path.lexists(q) and not q.is_symlink() and not is_gate_fake(q):
+            rows.append(("ERROR", f"REAL value at fake=true path {rel}: a login wrote over the gate fake; "
+                                  "move it out and rotate"))
+    for top, p in found:
         rel = p.relative_to(base).as_posix()
         parts = rel.split("/")
+        if (entries.get(rel) or {}).get("fake"):          # vault_found keeps only real content at a fake=true path
+            rows.append(("ERROR", f"REAL value at fake=true path {rel}: a login wrote over the gate fake; "
+                                  "move it out and rotate"))
+            continue
         fix = f"brain.py engine vault {parts[1]}" if top == "engines" and len(parts) > 2 else \
             f"brain.py vault add {rel}"
         again = ""
