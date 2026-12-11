@@ -3492,6 +3492,11 @@ class FileTests(FileBase):
             r = self.ok("watch", "--once", "--base", self.base)
         self.assertEqual(git(self.base, "rev-list", "--count", "HEAD").strip(), n,
                          git(self.base, "log", "--stat", "-3") + r.stdout)
+        self.assertEqual(B.connect_news(["WARNING big file", "connected: gemini"]), ["connected: gemini"])
+        self.write(self.home, ".gemini/GEMINI.md", "# new tool\n")       # a real change: a new tool appears
+        r = self.ok("watch", "--once", "--base", self.base)
+        self.assertGreater(int(git(self.base, "rev-list", "--count", "HEAD").strip()), int(n),
+                           "a real auto-connect must still commit: " + r.stdout)
 
     def test_watch_commits_the_bookkeeping_of_known_items(self):
         subprocess.run(["git", "init", "-q"], cwd=self.base)
@@ -4482,14 +4487,22 @@ class EverythingInBaseTests(ToolHome):
         self.git(lib, "add", "r.md")
         self.git(lib, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "c")
         self.git(lib, "worktree", "add", "-q", str(self.base / "projects/lib-rv-7"), "-b", "rv-7")
+        sep = self.base / "projects/solo"                        # --separate-git-dir: its own repo, not a worktree
+        sep.mkdir(parents=True)
+        (self.base / "worktrees").mkdir()
+        self.git(sep, "init", "-q", "--separate-git-dir", str(self.base / "worktrees/solo.git"))
+        self.assertFalse(B.is_linked_worktree(sep))
+        self.assertTrue(B.is_linked_worktree(self.base / "projects/lib-rv-7"))
         (self.base / "projects/notes-only").mkdir()
         (self.base / "projects/stray").mkdir()
         (self.base / "projects.json").write_text(json.dumps({"local_only": {"notes-only": "a report, no code",
                                                                             "lib": "x", "gone": "y"},
-                                                             "projects": {"lib-rv-7": {"remote": None}}}))
+                                                             "projects": {"lib-rv-7": {"remote": None},
+                                                                          "gone": {"remote": None}}}))
         r = self.ok_env("projects", "scan", "--base", str(self.base))
         reg = json.loads((self.base / "projects.json").read_text())
         self.assertIn("lib", reg["projects"], r.stdout)
+        self.assertIn("solo", reg["projects"], r.stdout)
         self.assertNotIn("lib-rv-7", reg["projects"], r.stdout)
         self.assertEqual(reg["local_only"], {"notes-only": "a report, no code", "lib": "x", "gone": "y"})
         self.assertIn("notes-only: local only, no git (a report, no code)", r.stdout)
@@ -5162,6 +5175,10 @@ class VaultTests(ToolHome):
         self.assertFalse(cred.is_symlink())
         self.assertEqual(cred.read_text(), "FAKE-VALUE from the gate\n")
         self.assertEqual(v.read_text(), real)                                 # the real secret is untouched
+        r = self.hb("engine", "vault", "w", "--base", str(self.base))      # vault again: refused, flag kept
+        self.assertIn('refused engines/w/.credentials.json: its vault entry is marked "fake"', r.stdout + r.stderr)
+        self.assertEqual(v.read_text(), real)
+        self.assertTrue(json.loads(reg_path.read_text())["entries"]["engines/w/.credentials.json"].get("fake"))
 
     def test_revault_never_leaves_the_path_missing(self):
         import threading

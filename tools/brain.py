@@ -11326,6 +11326,10 @@ def vault_files(base, files, tool, root, undo=False, dry=False, what="the tool")
         if src.is_symlink():
             continue                                  # already a link (vaulted or something else): untouched
         e = entries.get(rel)
+        if e and e.get("fake"):
+            log.append(f"refused {rel}: its vault entry is marked \"fake\" (a vault-gate switch put a fake file "
+                       "there on purpose; the real secret stays in the vault)")
+            continue
         if os.path.lexists(dst) and not (e and e.get("vault") == str(dst)):
             log.append(f"refused {rel}: {dst} already exists in the vault (not from this base); move it away first")
             continue
@@ -13421,7 +13425,9 @@ def is_linked_worktree(d):
     """True when folder D is a linked worktree of another repo (its .git is a file `gitdir: .../worktrees/X`), e.g. a
     team's projects/<repo>-rv-<N> folder: not a project of its own (its main repo lists it under `worktrees`)."""
     g = pathlib.Path(d) / ".git"
-    return g.is_file() and "/worktrees/" in (read(g) or "")
+    m = re.match(r"gitdir:\s*(.+)", (read(g) or "").strip()) if g.is_file() else None
+    gd = pathlib.Path(d) / m.group(1).strip() if m else None   # an absolute gitdir replaces the left side
+    return bool(gd) and (gd / "commondir").is_file()  # a --separate-git-dir repo has no commondir
 
 
 def project_info(repo):
@@ -13449,10 +13455,10 @@ def projects_scan(base):
     out = [f"{s}: {p.get('remote') or 'local only (no remote)'} [{p.get('branch')}]"
            + (f", {len(p['worktrees'])} worktree(s)" if p.get("worktrees") else "") for s, p in sorted(ps.items())]
     for s, why in sorted(local.items()):
-        if s in ps:
-            out.append(f"{s}: listed under \"local_only\" but it is a git project -> remove it from \"local_only\"")
-        elif not (base / "projects" / s).is_dir():
+        if not (base / "projects" / s).is_dir():
             out.append(f"{s}: listed under \"local_only\" but projects/{s} is gone -> remove it from \"local_only\"")
+        elif s in ps:
+            out.append(f"{s}: listed under \"local_only\" but it is a git project -> remove it from \"local_only\"")
         else:
             out.append(f"{s}: local only, no git ({why})")
     out += out_bad
