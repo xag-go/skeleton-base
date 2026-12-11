@@ -4473,6 +4473,55 @@ class EverythingInBaseTests(ToolHome):
         d = self.hb("doctor", "--base", str(self.base))
         self.assertIn("projects/Codex, which is not its own git repo", d.stdout + d.stderr)
 
+    def test_projects_scan_skips_linked_worktrees_and_lists_local_only(self):
+        """A linked worktree in projects/ (a team's <repo>-rv-N) is not a project; local_only folders are listed."""
+        lib = self.base / "projects/lib"
+        lib.mkdir(parents=True)
+        self.git(lib, "init", "-q", "-b", "main")
+        (lib / "r.md").write_text("x\n")
+        self.git(lib, "add", "r.md")
+        self.git(lib, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "c")
+        self.git(lib, "worktree", "add", "-q", str(self.base / "projects/lib-rv-7"), "-b", "rv-7")
+        (self.base / "projects/notes-only").mkdir()
+        (self.base / "projects/stray").mkdir()
+        (self.base / "projects.json").write_text(json.dumps({"local_only": {"notes-only": "a report, no code"},
+                                                             "projects": {"lib-rv-7": {"remote": None}}}))
+        r = self.ok_env("projects", "scan", "--base", str(self.base))
+        reg = json.loads((self.base / "projects.json").read_text())
+        self.assertIn("lib", reg["projects"], r.stdout)
+        self.assertNotIn("lib-rv-7", reg["projects"], r.stdout)
+        self.assertEqual(reg["local_only"], {"notes-only": "a report, no code"})
+        self.assertIn("notes-only: local only, no git (a report, no code)", r.stdout)
+        self.assertIn("stray: no git and not in projects.json", r.stdout)
+        self.assertNotIn("notes-only: no git and not", r.stdout)
+        self.assertNotIn("lib-rv-7", r.stdout)                  # an entry from an older scan is dropped too
+        (self.base / "projects.json").write_text(json.dumps({"local_only": ["notes-only"]}))
+        r = self.ok_env("projects", "scan", "--base", str(self.base))      # a wrong type: no crash, a clear line
+        self.assertIn('"local_only" must be a map', r.stdout)
+
+    def test_claude_memory_notes_go_to_git_but_secret_names_and_sessions_do_not(self):
+        """Claude Code's auto-memory (engines/claude*/projects/*/memory/*.md) is git-only; the rest of projects/ stays
+        denied, a secret-looking name still wins, and doctor accepts a tracked memory note."""
+        for rel, want in (("claude/projects/k/memory/MEMORY.md", "git"), ("claude-work/projects/k/memory/a.md", "git"),
+                          ("claude/projects/k/a.jsonl", "deny"), ("claude/projects/k/memory/sub/a.md", "deny"),
+                          ("claude/projects/k/memory/my-credentials.md", "deny"),
+                          ("codex/projects/k/memory/a.md", "deny"),
+                          ("claude/projects/.credentials-x/memory/a.md", "deny"),
+                          ("claude/projects/sessions/memory/a.md", "deny")):
+            self.assertEqual(B.engine_rule(rel), want, rel)
+        self.git(self.base, "init", "-q")
+        (self.base / ".gitignore").write_text(B.gitignore_layout() + "\n")
+        for probe, want in B.GIT_PROBES + (("engines/claude/projects/.credentials-x/memory/a.md", True),
+                                           ("engines/claude/projects/sessions/memory/a.md", True)):
+            r = subprocess.run(["git", "-C", str(self.base), "check-ignore", "-q", "--no-index", probe])
+            self.assertEqual(r.returncode == 0, want, probe)
+        self.assertIn(B.gitignore_layout() + "\n", (REPO / ".gitignore").read_text())   # the shipped copy too
+        note = self.base / "engines/claude/projects/-home-u/memory/MEMORY.md"
+        note.parent.mkdir(parents=True)
+        note.write_text("- a note\n")
+        self.git(self.base, "add", str(note))
+        self.assertEqual([], [x for x in B.doctor_git(self.base) if "memory" in x[1]])
+
     def test_doctor_reports_outside_split_brain_and_unwired_dirs(self):
         (self.home / "repo1").mkdir()
         self.git(self.home / "repo1", "init", "-q")

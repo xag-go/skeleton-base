@@ -10183,6 +10183,9 @@ ENGINE_SAFE = {         # Syncthing + git: rules, agents, skills, memories, hook
 ENGINE_GIT_ONLY = {     # git only (the pre-commit guard reads their content first); never Syncthing
     "claude*": ("settings.json", "plugins/installed_plugins.json", "plugins/known_marketplaces.json"),
 }
+ENGINE_GIT_UNDER_DENY = {   # git only, inside a denied folder: Claude Code's auto-memory notes (one level, *.md only);
+    "claude*": ("projects/*/memory/*.md",),    # the deny file names (secret-looking) still win
+}
 ENGINE_DENY_FILES = (".credentials*", ".claude.json*", ".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "*.kdbx",
                      "id_rsa*", "id_ed25519*", "id_ecdsa*", "auth.json", "auth-*.json", "*token*.json", "*.token",
                      "*credentials*", "*secret*.json", "oauth*.json", "*.db", "*.db-*", "*.sqlite*", "*.log",
@@ -10239,6 +10242,10 @@ def engine_rule(rel, shares=None):
     if len(parts) < 2:
         return "sync" if rel in ("README.md",) else "no"
     tool, r = parts[0], "/".join(parts[1:])
+    if not any(fnmatch.fnmatchcase(x, g) for x in parts[1:] for g in ENGINE_DENY_FILES) and \
+            any(fnmatch.fnmatchcase(tool, k) and any(_glob_rx(g).match(r) and _wild_dirs_ok(g, r) for g in pats)
+                for k, pats in ENGINE_GIT_UNDER_DENY.items()):
+        return "git"
     if any(fnmatch.fnmatchcase(parts[-1], g) for g in ENGINE_DENY_FILES) or \
             any(fnmatch.fnmatchcase(d, g) for d in parts[1:-1] for g in ENGINE_DENY_DIRS) or \
             (len(parts) == 2 and any(fnmatch.fnmatchcase(parts[-1], g) for g in ENGINE_DENY_TOP)):
@@ -10250,6 +10257,12 @@ def engine_rule(rel, shares=None):
             if fnmatch.fnmatchcase(tool, k) and _safe_match(r, pats):
                 return kind
     return "no"
+
+
+def _wild_dirs_ok(pat, r):
+    """True when no folder of R that PAT's wildcards match is itself a denied folder name (ENGINE_GIT_UNDER_DENY)."""
+    return not any(seg != lit and any(fnmatch.fnmatchcase(seg, g) for g in ENGINE_DENY_DIRS)
+                   for seg, lit in zip(r.split("/")[:-1], pat.split("/")[:-1]))
 
 
 def _parents(pat):
@@ -10281,7 +10294,15 @@ def gitignore_layout(shares=None):
                                                                             f"!/engines/{k}/{sub}/**"]
     out.append("# hard denies last: they win over every line above")
     out += [f"/engines/**/{g}" for g in ENGINE_DENY_FILES]
-    out += [f"/engines/**/{d}/" for d in ENGINE_DENY_DIRS]
+    under = {g.split("/")[0] for pats in ENGINE_GIT_UNDER_DENY.values() for g in pats}
+    out += [f"/engines/**/{d}/**" if d in under else f"/engines/**/{d}/" for d in ENGINE_DENY_DIRS]
+    for k, pats in ENGINE_GIT_UNDER_DENY.items():           # a denied folder's contents only, so git can re-include
+        for g in pats:
+            out += [f"!/engines/{k}/{par}" for par in _parents(g)] + [f"!/engines/{k}/{g}"]
+            out += [f"/engines/{k}/{'/'.join(g.split('/')[:-1])}/{f}" for f in ENGINE_DENY_FILES]   # secrets win
+            for par in _parents(g):                         # a re-included wildcard folder with a denied name
+                if "*" in par.rstrip("/").split("/")[-1]:
+                    out += [f"/engines/{k}/{par[:-2]}{f}/" for f in ENGINE_DENY_FILES + ENGINE_DENY_DIRS]
     out += [f"/engines/*/{g}" for g in ENGINE_DENY_TOP]
     out += [f"/engines/{n}/{g}" for n, pats in sorted({**ENGINE_HEAVY, **(shares or {}).get(HEAVY, {})}.items())
             for g in pats]                                                                     # regenerated, heavy
@@ -11784,7 +11805,10 @@ GIT_PROBES = (("engines/x/.credentials.json", True), ("engines/x/.claude.json", 
               ("data/x.bin", True), ("engines/x/CLAUDE.md", False), ("engines/x/skills/s/SKILL.md", False),
               ("engines/x/memories/MEMORY.md", False), ("engines/x/skills/s/.env", True),
               ("engines/x/skills/x-token-spend/SKILL.md", False), ("engines/x/auth-profiles.json", True),
-              ("engines/claude/settings.json", False), ("engines/x/skills/s/sessions/a.md", True))
+              ("engines/claude/settings.json", False), ("engines/x/skills/s/sessions/a.md", True),
+              ("engines/claude/projects/k/memory/MEMORY.md", False), ("engines/claude/projects/k/a.jsonl", True),
+              ("engines/claude/projects/k/memory/sub/a.md", True), ("engines/x/projects/k/memory/a.md", True),
+              ("engines/claude/projects/k/memory/my-credentials.md", True))
 
 
 def looks_secret(text):
@@ -13390,6 +13414,13 @@ def is_own_repo(d):
     return bool(top) and os.path.realpath(top) == os.path.realpath(d)
 
 
+def is_linked_worktree(d):
+    """True when folder D is a linked worktree of another repo (its .git is a file `gitdir: .../worktrees/X`), e.g. a
+    team's projects/<repo>-rv-<N> folder: not a project of its own (its main repo lists it under `worktrees`)."""
+    g = pathlib.Path(d) / ".git"
+    return g.is_file() and "/worktrees/" in (read(g) or "")
+
+
 def project_info(repo):
     return {"remote": git_out("-C", str(repo), "remote", "get-url", "origin"),
             "branch": git_out("-C", str(repo), "rev-parse", "--abbrev-ref", "HEAD"),
@@ -13401,11 +13432,26 @@ def projects_scan(base):
     reg = reg_load(base, PROJECTS_REG)
     ps = reg.setdefault("projects", {})
     for d in sorted((base / "projects").iterdir()) if (base / "projects").is_dir() else []:
-        if d.is_dir() and not d.name.startswith(".") and is_own_repo(d):
+        if d.is_dir() and not d.name.startswith(".") and is_own_repo(d) and not is_linked_worktree(d):
             ps[d.name] = project_info(d)
+    for slug in [s for s in ps if is_linked_worktree(base / "projects" / s)]:
+        ps.pop(slug)                                    # listed by an older scan: its main repo lists it
     reg_save(base, PROJECTS_REG, reg)
-    return [f"{s}: {p.get('remote') or 'local only (no remote)'} [{p.get('branch')}]"
-            + (f", {len(p['worktrees'])} worktree(s)" if p.get("worktrees") else "") for s, p in sorted(ps.items())]
+    local = reg.get("local_only") or {}                 # {folder: why}: projects/ folders kept on purpose without git
+    if not isinstance(local, dict):
+        local = {}
+        out_bad = ['projects.json "local_only" must be a map {"name": "why"}: ignored']
+    else:
+        out_bad = []
+    out = [f"{s}: {p.get('remote') or 'local only (no remote)'} [{p.get('branch')}]"
+           + (f", {len(p['worktrees'])} worktree(s)" if p.get("worktrees") else "") for s, p in sorted(ps.items())]
+    out += [f"{s}: local only, no git ({why})" for s, why in sorted(local.items())] + out_bad
+    for d in sorted((base / "projects").iterdir()) if (base / "projects").is_dir() else []:
+        if d.is_dir() and not d.name.startswith(".") and d.name not in ps and d.name not in local \
+                and not (d / ".git").exists():
+            out.append(f"{d.name}: no git and not in projects.json -> `git init` it, or list it under \"local_only\" "
+                       "in projects.json ({\"name\": \"why\"})")
+    return out
 
 
 def projects_clone(base, dry_run=False):
