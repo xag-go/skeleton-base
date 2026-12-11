@@ -4,3 +4,4 @@ bump: patch
 - watch filing applies its lines on the page text read again right before writing, so a session's save in between is kept.
 - Tests: every temp dir of a test run lives in one folder (`~/.cache/work-tmp/skeleton-tests` when present), removed at exit, on SIGTERM/SIGHUP/SIGINT, and by the next run when its process is gone.
 - The vault page `wiki/secrets.md` is rewritten only after keeping a copy of any hand edit in `.brain/backups/tidy-putback/` (named in `progress/agents.log`); test runs use a per-user temp folder when `~/.cache/work-tmp` is missing.
+- watch makes no commit when the only change in `.brain/collector.json` is its runs list (the per-run log); the real collector state (hashes) is still committed with the next real change. Before: about 200 empty "watch: auto-connect" / "watch: generated pages" commits in 12 hours.

@@ -9489,11 +9489,29 @@ WATCH_COMMIT = ("raw/inbox/collected", "wiki/index.md", "maps/brain.canvas", "ma
                 ".brain/collector.json", WATCH_CFG, ".kits.json")
 
 
+def runs_only_change(base, r):
+    """True when the file differs from HEAD only in its "runs" list (the per-run log): the real state (hashes,
+    offsets) is the same, so it waits for the next commit that carries a real change (it is robot-owned)."""
+    try:
+        old = subprocess.run(["git", "-C", str(base), "show", f"HEAD:{r}"], capture_output=True, text=True)
+        if old.returncode:
+            return False
+        a, b = json.loads(old.stdout), json.loads(read(pathlib.Path(base) / r) or "")
+    except (OSError, ValueError):
+        return False
+    if not isinstance(a, dict) or not isinstance(b, dict) or a == b:
+        return False
+    a.pop("runs", None); b.pop("runs", None)
+    return a == b
+
+
 def git_commit(base, msg, extra=(), dirty0=()):
     """Commit only the files the pipeline writes, only if they changed. Never pushes."""
     def git(*a):
         return subprocess.run(["git", "-C", str(base), *a], capture_output=True, text=True)
     paths = [p for p in dict.fromkeys(WATCH_COMMIT + tuple(extra))]
+    if runs_only_change(base, ".brain/collector.json"):       # 2026-12-11: a run log alone is not worth a commit
+        paths.remove(".brain/collector.json")
     pages = [p for p in extra if p.startswith("wiki/") and p != "wiki/index.md"]
     group = [(pages + [FILED, ".brain/manifest.json"])] if FILED in extra and pages else []
     return bool(commit_only(base, paths, msg, "Skeleton Base watch", "watch@localhost", dirty0, guard=True,

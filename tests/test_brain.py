@@ -85,7 +85,8 @@ def _run_tmp_root():
         for d in pathlib.Path(tempfile.gettempdir()).glob("skb-runs-*"):   # our old private roots of killed runs
             try:
                 s2 = os.lstat(d)
-                if not stat.S_ISDIR(s2.st_mode) or s2.st_uid != os.getuid() or d == root:
+                if not stat.S_ISDIR(s2.st_mode) or s2.st_uid != os.getuid() or d == root or \
+                        time.time() - s2.st_mtime < 600:     # a run starting right now is not swept
                     continue
                 for r2 in d.glob("run-*"):
                     try:
@@ -3597,6 +3598,24 @@ class FileTests(FileBase):
         self.assertIn("SESSION HALF-DONE EDIT", pg.read_text())
         self.assertIn("privacy page", pg.read_text(), "the line is still filed on the page")
         self.assertEqual(git(self.base, "diff", "--cached", "--name-only").split(), ["notes-staged.md"])
+
+    def test_watch_makes_no_commit_when_only_the_collector_run_log_changed(self):
+        """2026-12-11: 198 watch commits in 12 h ('watch: auto-connect', 'watch: generated pages') changed only the
+        runs list of .brain/collector.json. A run log alone makes no commit; a real state change (hashes) does."""
+        subprocess.run(["git", "init", "-q"], cwd=self.base)
+        man = self.base / ".brain/collector.json"
+        man.parent.mkdir(parents=True, exist_ok=True)
+        man.write_text(json.dumps({"hashes": {"a": {}}, "runs": [{"at": "1"}]}))
+        git(self.base, "add", "-A")
+        git(self.base, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "start")
+        head = git(self.base, "rev-parse", "HEAD")
+        man.write_text(json.dumps({"hashes": {"a": {}}, "runs": [{"at": "1"}, {"at": "2"}]}))
+        self.assertFalse(B.git_commit(self.base, "watch: generated pages"))
+        self.assertEqual(git(self.base, "rev-parse", "HEAD"), head, "no commit for a run log alone")
+        self.assertIn('"at": "2"', man.read_text(), "the run is still logged in the file")
+        man.write_text(json.dumps({"hashes": {"a": {}, "b": {}}, "runs": [{"at": "1"}, {"at": "2"}, {"at": "3"}]}))
+        self.assertTrue(B.git_commit(self.base, "watch: collect 1 new"))
+        self.assertIn('"b"', git(self.base, "show", "HEAD:.brain/collector.json"), "real state is committed")
 
     def test_filing_keeps_a_session_edit_saved_while_it_runs(self):
         """2026-12-11: filing read the page, then wrote its own copy back; a session save in between was lost."""
