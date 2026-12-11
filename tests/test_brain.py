@@ -5184,6 +5184,84 @@ class VaultTests(ToolHome):
         self.assertEqual(v.read_text(), real)
         self.assertTrue(json.loads(reg_path.read_text())["entries"]["engines/w/.credentials.json"].get("fake"))
 
+    def test_a_real_value_at_a_fake_path_is_reported_and_never_revaulted(self):
+        """fake=true alone skips nothing: when a login wrote a REAL secret over the gate fake, doctor reports an ERROR
+        and revault leaves both the file and the vault copy alone (vault audit 5, #4)."""
+        self.ok_env("engine", "vault", "w", "--base", str(self.base))
+        v = self.vault / "w/.credentials.json"
+        real = v.read_text()
+        cred = self.tool_rewrite("engines/w/.credentials.json",
+                                 json.dumps({"tokens": {"access_token": "SECRET-VALUE-a", "id_token": "x.fake"}}))
+        reg_path = self.base / B.VAULT_REG
+        reg = json.loads(reg_path.read_text())
+        reg["entries"]["engines/w/.credentials.json"]["fake"] = True
+        reg_path.write_text(json.dumps(reg))
+        self.assertIn("engines/w/.credentials.json", [p.relative_to(self.base).as_posix()
+                                                       for _, p in B.vault_found(self.base)])
+        r = self.hb("doctor", "--base", str(self.base))
+        self.assertRegex(r.stdout, r"ERROR.*REAL value at fake=true path engines/w/.credentials.json")
+        self.assertNotIn("SECRET-VALUE", r.stdout + r.stderr)
+        r = self.ok_env("engine", "revault", "--all", "--base", str(self.base))
+        self.assertIn("REAL value at fake=true path engines/w/.credentials.json", r.stdout)
+        self.assertNotIn("re-vaulted: engines/w/.credentials.json", r.stdout)
+        self.assertNotIn("SECRET-VALUE", r.stdout + r.stderr)
+        self.assertFalse(cred.is_symlink())
+        self.assertEqual(v.read_text(), real)                                 # the vault copy is untouched
+
+    def test_a_real_value_at_a_fake_path_outside_engines_is_reported(self):
+        f = self.base / "apps/tool/.env"
+        f.parent.mkdir(parents=True)
+        f.write_text("KEY=FAKE-1\n")
+        reg_path = self.base / B.VAULT_REG
+        reg_path.parent.mkdir(parents=True, exist_ok=True)
+        reg = json.loads(reg_path.read_text()) if reg_path.exists() else {}
+        reg.setdefault("entries", {})["apps/tool/.env"] = {"vault": str(self.vault / "apps/.env"), "fake": True}
+        reg_path.write_text(json.dumps(reg))
+        self.assertEqual([r for r in B.vault_rows(self.base) if "apps/tool/.env" in r[1]], [])
+        f.write_text("KEY=SECRET-VALUE\n")
+        rows = [r for r in B.vault_rows(self.base) if "apps/tool/.env" in r[1]]
+        self.assertEqual([r[0] for r in rows], ["ERROR"])
+        self.assertNotIn("SECRET-VALUE", rows[0][1])
+
+    def test_is_gate_fake_reads_the_content(self):
+        d = self.base / "fk"
+        d.mkdir()
+        gate = {"OPENAI_API_KEY": None, "auth_mode": "chatgpt", "last_refresh": "2026-12-11T00:00:00Z",
+                "tokens": {"access_token": "a.fake", "id_token": "b.fake", "refresh_token": "vgrt.AbCdEfGhIjKl.1796996605." + "m" * 43,
+                           "account_id": "acct"}}
+        cases = (("a.json", json.dumps({"tokens": {"access_token": "a.fake", "id_token": "b.fake"}}), True),
+                 ("gate.json", json.dumps(gate), True),
+                 ("rt.json", json.dumps({**gate, "tokens": {**gate["tokens"], "refresh_token": "rt_real"}}), False),
+                 ("key.json", json.dumps({**gate, "OPENAI_API_KEY": "sk-real"}), False),
+                 ("extra.json", json.dumps({**gate, "other": "x"}), False),
+                 ("arr.json", json.dumps(["FAKE", "sk-real"]), False),
+                 ("deep.json", "[" * 100000 + '"FAKE", "sk-real"' + "]" * 100000, False),
+                 ("mode.json", json.dumps({**gate, "auth_mode": {"api_key": "sk-real"}}), False),
+                 ("vg.json", json.dumps({**gate, "tokens": {**gate["tokens"], "refresh_token": "vgrt.bad"}}), False),
+                 ("vg2.json", json.dumps({**gate, "tokens": {**gate["tokens"], "refresh_token": "vgrt.a.b.c"}}), False),
+                 ("dup.json", json.dumps(gate)[:-1] + ', "OPENAI_API_KEY": "sk-real", "OPENAI_API_KEY": null}', False),
+                 ("bom.json", "\ufeff" + '{"OPENAI_API_KEY": "sk-real", "auth_mode": "FAKE"}', False),
+                 ("bom.env", "\ufeffKEY=FAKE-1\n", False),
+                 ("vg3.json", json.dumps({**gate, "tokens": {**gate["tokens"], "refresh_token":
+                                                         gate["tokens"]["refresh_token"] + ".extra"}}), False),
+                 ("long.json", json.dumps({**gate, "last_refresh": "x" * 65}), False),
+                 ("colon.yml", "FAKE_MODE: sk-realsecret\n", False), ("colon2.yml", "api_key: FAKE-1\n", True),
+                 ("bigint.json", '{"auth_mode": "FAKE", "n": ' + "9" * 5000 + "}", False),
+                 ("h.env", "KEY=sk-real # was FAKE\n", False),
+                 ("b.json", json.dumps({"tokens": {"access_token": "real", "id_token": "b.fake"}}), False),
+                 ("c.json", json.dumps({"api_key": "x.fake"}), False),
+                 ("d.env", "# gate\nKEY=FAKE-1\nOTHER=FAKE-2\n", True),
+                 ("e.env", "KEY=FAKE-1\nOTHER=real\n", False),
+                 ("f.env", "", False), ("g.txt", "FAKE " + "x" * (B.GATE_FAKE_MAX + 1), False))
+        for name, text, want in cases:
+            (d / name).write_text(text)
+            self.assertEqual(B.is_gate_fake(d / name), want, name)
+        os.mkfifo(d / "pipe")                                         # never blocks, never a fake
+        self.assertFalse(B.is_gate_fake(d / "pipe"))
+        os.symlink(d / "a.json", d / "link.json")
+        self.assertFalse(B.is_gate_fake(d / "link.json"))
+        self.assertFalse(B.is_gate_fake(d / "missing.json"))
+
     def test_revault_never_leaves_the_path_missing(self):
         import threading
         self.ok_env("engine", "vault", "w", "--base", str(self.base))
