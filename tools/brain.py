@@ -12088,6 +12088,10 @@ def vault_page(base):
 GENERATED_STATE = ".brain/backups/generated.json"
 
 
+def _no_updated(text):
+    return re.sub(r"(?m)^updated: .*\n", "", text or "")
+
+
 def write_generated(base, r, text):
     """Write a generated page; if someone edited it since this tool last wrote it, their text is first kept in
     .brain/backups/tidy-putback/<time>/ and named in progress/agents.log (2026-12-11: never a silent loss)."""
@@ -12098,7 +12102,9 @@ def write_generated(base, r, text):
         st = {}
     kept, cur = set(), read(p)
     for _ in range(5):                       # a save landing while we copy is copied too, then read again
-        if cur is not None and cur != text and sha(cur.encode()) != st.get(r) and sha(cur.encode()) not in kept:
+        ours = r not in st and _no_updated(cur) == _no_updated(text)   # written by an older release, before the state
+        if cur is not None and cur != text and not ours and sha(cur.encode()) != st.get(r) and \
+                sha(cur.encode()) not in kept:
             stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
             keep = base / TIDY_PUTBACK / stamp / r
             keep.parent.mkdir(parents=True, exist_ok=True)

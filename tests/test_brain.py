@@ -77,10 +77,26 @@ def _run_tmp_root():
     try:
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         st = os.lstat(root)
-        safe = stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o077
+        safe = stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and \
+            (work.is_dir() or not st.st_mode & 0o077)   # strict mode only for the shared system temp dir
     except OSError:
         safe = False
     if not safe:                                       # someone else's, open, a file or a dead link: a private one
+        for d in pathlib.Path(tempfile.gettempdir()).glob("skb-runs-*"):   # our old private roots of killed runs
+            try:
+                s2 = os.lstat(d)
+                if not stat.S_ISDIR(s2.st_mode) or s2.st_uid != os.getuid() or d == root:
+                    continue
+                for r2 in d.glob("run-*"):
+                    try:
+                        os.kill(int(r2.name.split("-")[1]), 0)
+                    except ProcessLookupError:
+                        force_rmtree(r2)
+                    except (ValueError, IndexError, PermissionError):
+                        pass
+                d.rmdir()                                # only when empty
+            except OSError:
+                pass
         root = private = pathlib.Path(tempfile.mkdtemp(prefix="skb-runs-"))
     for old in root.glob("run-*"):
         try:
@@ -4032,6 +4048,12 @@ class TidyTests(FileBase):
         self.assertEqual((self.base / r).read_text(), "v1\n")      # not overwritten
         kept = [k.read_text() for k in (self.base / B.TIDY_PUTBACK).rglob("gen-busy.md")]
         self.assertIn("session save 1\n", kept)
+
+    def test_generated_page_from_an_older_release_is_not_called_a_hand_edit(self):
+        r = "wiki/gen-old.md"
+        (self.base / r).write_text("---\ntitle: G\nupdated: 2026-01-01\n---\n\nbody\n")   # old write(), no state
+        B.write_generated(self.base, r, "---\ntitle: G\nupdated: 2026-12-11\n---\n\nbody\n")
+        self.assertFalse((self.base / B.TIDY_PUTBACK).exists())
 
     def test_cited_raws_are_whole_paths(self):
         t = "sources: [raw/inbox/collected/a/note.md.bak, raw/inbox/collected/a/x.md]\n([raw](../raw/inbox/collected/a/y.md))"
