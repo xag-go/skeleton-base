@@ -71,8 +71,9 @@ def _run_tmp_root():
     /tmp. A run that was killed -9 leaves its folder: the next run removes run folders whose process is gone."""
     import atexit, signal
     work = _REAL_HOME / ".cache" / "work-tmp"
-    root = (work / "skeleton-tests") if work.is_dir() else pathlib.Path(tempfile.gettempdir()) / "skb-runs"
-    root.mkdir(parents=True, exist_ok=True)
+    root = (work / "skeleton-tests") if work.is_dir() else \
+        pathlib.Path(tempfile.gettempdir()) / f"skb-runs-{os.getuid()}"      # per user: never a shared folder
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
     for old in root.glob("run-*"):
         try:
             pid = int(old.name.split("-")[1])
@@ -3995,6 +3996,17 @@ class TidyTests(FileBase):
                          "the session's staging is kept exactly")
         self.assertIn("session staged this", git(self.base, "diff", "--cached"))
         self.assertEqual(git(self.base, "status", "--porcelain", "--", "maps").strip(), "")
+
+    def test_generated_page_keeps_a_hand_edit_it_replaces(self):
+        r = "wiki/gen-test.md"
+        B.write_generated(self.base, r, "v1\n")
+        B.write_generated(self.base, r, "v2\n")                  # nobody edited: no copy
+        self.assertFalse((self.base / B.TIDY_PUTBACK).exists())
+        (self.base / r).write_text("v2\nHAND EDIT\n")
+        B.write_generated(self.base, r, "v3\n")
+        self.assertEqual((self.base / r).read_text(), "v3\n")
+        kept = list((self.base / B.TIDY_PUTBACK).rglob("gen-test.md"))
+        self.assertTrue(kept and "HAND EDIT" in kept[0].read_text())
 
     def test_cited_raws_are_whole_paths(self):
         t = "sources: [raw/inbox/collected/a/note.md.bak, raw/inbox/collected/a/x.md]\n([raw](../raw/inbox/collected/a/y.md))"

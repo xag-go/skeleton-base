@@ -12081,8 +12081,36 @@ def vault_page(base):
     cur = read(p) or ""
     if cur.split("\n---\n", 1)[-1].strip() == body.strip():
         return False
-    write(p, f"---\ntitle: Secrets in the vault\nsources: [brain.py vault]\nupdated: {today()}\nscope: private\n---\n\n{body}")
+    write_generated(base, VAULT_PAGE, f"---\ntitle: Secrets in the vault\nsources: [brain.py vault]\nupdated: {today()}\n"
+                                      f"scope: private\n---\n\n{body}")
     return True
+
+
+GENERATED_STATE = ".brain/backups/generated.json"
+
+
+def write_generated(base, r, text):
+    """Write a generated page; if someone edited it since this tool last wrote it, their text is first kept in
+    .brain/backups/tidy-putback/<time>/ and named in progress/agents.log (2026-12-11: never a silent loss)."""
+    base, p = pathlib.Path(base), pathlib.Path(base) / r
+    try:
+        st = json.loads(read(base / GENERATED_STATE) or "{}")
+    except ValueError:
+        st = {}
+    cur = read(p)
+    if cur is not None and cur != text and sha(cur.encode()) != st.get(r):
+        stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        keep = base / TIDY_PUTBACK / stamp / r
+        keep.parent.mkdir(parents=True, exist_ok=True)
+        keep.write_text(cur, encoding="utf-8")
+        if (base / "progress").is_dir():
+            with open(base / "progress" / "agents.log", "a", encoding="utf-8") as f:
+                f.write(f"{dt.datetime.now().strftime('%Y-%m-%d %H:%M')} | brain.py | rewrote generated {r}; the text "
+                        f"it replaced (edited by hand since) is kept in {rel(keep, base)}\n")
+    write(p, text)
+    st[r] = sha(text.encode())
+    (base / GENERATED_STATE).parent.mkdir(parents=True, exist_ok=True)
+    atomic_write(base / GENERATED_STATE, json.dumps(st, sort_keys=True) + "\n")
 
 
 MIRROR_MAX = 5 * 1024 * 1024

@@ -3,3 +3,4 @@ bump: patch
 - tidy and watch commit only their own files (`commit_only`): exact files, never a file already changed before their run or staged by a session, built in a private git index (the shared index is never reset), HEAD moved only if nobody moved it; file names taken literally. tidy's pages commit all or none; a filed page and its bookkeeping too. Before, one tidy commit swept in 127 files of other sessions' work.
 - watch filing applies its lines on the page text read again right before writing, so a session's save in between is kept.
 - Tests: every temp dir of a test run lives in one folder (`~/.cache/work-tmp/skeleton-tests` when present), removed at exit, on SIGTERM/SIGHUP/SIGINT, and by the next run when its process is gone.
+- The vault page `wiki/secrets.md` is rewritten only after keeping a copy of any hand edit in `.brain/backups/tidy-putback/` (named in `progress/agents.log`); test runs use a per-user temp folder when `~/.cache/work-tmp` is missing.
