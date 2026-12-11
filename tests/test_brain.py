@@ -74,6 +74,9 @@ def _run_tmp_root():
     root = (work / "skeleton-tests") if work.is_dir() else \
         pathlib.Path(tempfile.gettempdir()) / f"skb-runs-{os.getuid()}"      # per user: never a shared folder
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    st = os.lstat(root)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        root = pathlib.Path(tempfile.mkdtemp(prefix="skb-runs-"))       # someone else's or open folder: a private one
     for old in root.glob("run-*"):
         try:
             pid = int(old.name.split("-")[1])

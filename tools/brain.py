@@ -12097,16 +12097,22 @@ def write_generated(base, r, text):
         st = json.loads(read(base / GENERATED_STATE) or "{}")
     except ValueError:
         st = {}
-    cur = read(p)
-    if cur is not None and cur != text and sha(cur.encode()) != st.get(r):
-        stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-        keep = base / TIDY_PUTBACK / stamp / r
-        keep.parent.mkdir(parents=True, exist_ok=True)
-        keep.write_text(cur, encoding="utf-8")
-        if (base / "progress").is_dir():
-            with open(base / "progress" / "agents.log", "a", encoding="utf-8") as f:
-                f.write(f"{dt.datetime.now().strftime('%Y-%m-%d %H:%M')} | brain.py | rewrote generated {r}; the text "
-                        f"it replaced (edited by hand since) is kept in {rel(keep, base)}\n")
+    kept, cur = set(), read(p)
+    for _ in range(5):                       # a save landing while we copy is copied too, then read again
+        if cur is not None and cur != text and sha(cur.encode()) != st.get(r) and sha(cur.encode()) not in kept:
+            stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+            keep = base / TIDY_PUTBACK / stamp / r
+            keep.parent.mkdir(parents=True, exist_ok=True)
+            keep.write_text(cur, encoding="utf-8")
+            kept.add(sha(cur.encode()))
+            if (base / "progress").is_dir():
+                with open(base / "progress" / "agents.log", "a", encoding="utf-8") as f:
+                    f.write(f"{dt.datetime.now().strftime('%Y-%m-%d %H:%M')} | brain.py | rewrote generated {r}; the "
+                            f"text it replaced (edited by hand since) is kept in {rel(keep, base)}\n")
+        again = read(p)
+        if again == cur:
+            break
+        cur = again
     write(p, text)
     st[r] = sha(text.encode())
     (base / GENERATED_STATE).parent.mkdir(parents=True, exist_ok=True)
