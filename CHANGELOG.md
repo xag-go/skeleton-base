@@ -10,6 +10,7 @@ Changes to the skeleton structure and tools (not to anyone's content).
   fact, so it no longer gives false warnings. Every other check stays as it was; a live page warns as before.
 - The size check also skips a page whose frontmatter has a non-empty `size_ok:` reason (for example
   `size_ok: PDF source, built as one document`). An empty `size_ok:` still warns.
+- `consolidate` and the weekly tidy list still see superseded/archived pages (only lint skips them).
 
 ## v1.8.19 - 2026-12-11
 
