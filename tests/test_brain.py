@@ -4484,17 +4484,21 @@ class EverythingInBaseTests(ToolHome):
         self.git(lib, "worktree", "add", "-q", str(self.base / "projects/lib-rv-7"), "-b", "rv-7")
         (self.base / "projects/notes-only").mkdir()
         (self.base / "projects/stray").mkdir()
-        (self.base / "projects.json").write_text(json.dumps({"local_only": {"notes-only": "a report, no code"},
+        (self.base / "projects.json").write_text(json.dumps({"local_only": {"notes-only": "a report, no code",
+                                                                            "lib": "x", "gone": "y"},
                                                              "projects": {"lib-rv-7": {"remote": None}}}))
         r = self.ok_env("projects", "scan", "--base", str(self.base))
         reg = json.loads((self.base / "projects.json").read_text())
         self.assertIn("lib", reg["projects"], r.stdout)
         self.assertNotIn("lib-rv-7", reg["projects"], r.stdout)
-        self.assertEqual(reg["local_only"], {"notes-only": "a report, no code"})
+        self.assertEqual(reg["local_only"], {"notes-only": "a report, no code", "lib": "x", "gone": "y"})
         self.assertIn("notes-only: local only, no git (a report, no code)", r.stdout)
         self.assertIn("stray: no git and not in projects.json", r.stdout)
         self.assertNotIn("notes-only: no git and not", r.stdout)
         self.assertNotIn("lib-rv-7", r.stdout)                  # an entry from an older scan is dropped too
+        self.assertIn('lib: listed under "local_only" but it is a git project', r.stdout)
+        self.assertNotIn("lib: local only, no git", r.stdout)
+        self.assertIn('gone: listed under "local_only" but projects/gone is gone', r.stdout)
         (self.base / "projects.json").write_text(json.dumps({"local_only": ["notes-only"]}))
         r = self.ok_env("projects", "scan", "--base", str(self.base))      # a wrong type: no crash, a clear line
         self.assertIn('"local_only" must be a map', r.stdout)
@@ -5137,6 +5141,27 @@ class VaultTests(ToolHome):
                                  "oauth-token", "team"]))
         r = self.ok_env("engine", "revault", "--base", str(self.base))      # nothing left: says so
         self.assertIn("nothing to do", r.stdout)
+
+    def test_revault_and_doctor_skip_a_fake_entry(self):
+        """A vault-gate switch puts a FAKE plain file where a vaulted secret was, on purpose; its vault.json entry has
+        "fake": true. revault must never copy it over the real vault file, and doctor/watch must not flag it."""
+        self.ok_env("engine", "vault", "w", "--base", str(self.base))
+        v = self.vault / "w/.credentials.json"
+        real = v.read_text()
+        cred = self.tool_rewrite("engines/w/.credentials.json", "FAKE-VALUE from the gate\n")
+        reg_path = self.base / B.VAULT_REG
+        reg = json.loads(reg_path.read_text())
+        reg["entries"]["engines/w/.credentials.json"]["fake"] = True
+        reg_path.write_text(json.dumps(reg))
+        self.assertNotIn("engines/w/.credentials.json", [p.relative_to(self.base).as_posix()
+                                                          for _, p in B.vault_found(self.base)])
+        r = self.hb("doctor", "--base", str(self.base))
+        self.assertNotIn("not in the vault: engines/w/.credentials.json", r.stdout)
+        r = self.ok_env("engine", "revault", "--all", "--base", str(self.base))
+        self.assertNotIn("re-vaulted: engines/w/.credentials.json", r.stdout)
+        self.assertFalse(cred.is_symlink())
+        self.assertEqual(cred.read_text(), "FAKE-VALUE from the gate\n")
+        self.assertEqual(v.read_text(), real)                                 # the real secret is untouched
 
     def test_revault_never_leaves_the_path_missing(self):
         import threading

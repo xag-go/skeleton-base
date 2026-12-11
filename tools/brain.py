@@ -11535,6 +11535,8 @@ def revault(base, name=None, dry=False):
             continue                                      # missing: doctor reports the broken link
         if stat.S_ISLNK(st.st_mode) or not isinstance(v, str) or not v:
             continue
+        if e.get("fake"):                                 # a vault-gate switch put a FAKE here on purpose (the real
+            continue                                      # secret is in the gate): never copy it over the vault
         isdir, dst = e.get("kind") == "dir", pathlib.Path(v)
         if not (stat.S_ISDIR(st.st_mode) if isdir else stat.S_ISREG(st.st_mode)):
             log.append(f"skipped {rel}: it is not a {'folder' if isdir else 'file'} now (left as it is)")
@@ -11633,7 +11635,8 @@ def vault_found(base):
                 out += [(top, p) for p in vault_secrets(c)]
             elif c.is_file() and vault_secret_name(c.name):
                 out.append((top, c))
-    return out
+    fake = {k for k, v in vault_entries(base).items() if v.get("fake")}   # gate fakes on purpose: not secrets
+    return [(t, p) for t, p in out if p.relative_to(base).as_posix() not in fake]
 
 
 def vault_in_reg(parts, entries):
@@ -13445,7 +13448,14 @@ def projects_scan(base):
         out_bad = []
     out = [f"{s}: {p.get('remote') or 'local only (no remote)'} [{p.get('branch')}]"
            + (f", {len(p['worktrees'])} worktree(s)" if p.get("worktrees") else "") for s, p in sorted(ps.items())]
-    out += [f"{s}: local only, no git ({why})" for s, why in sorted(local.items())] + out_bad
+    for s, why in sorted(local.items()):
+        if s in ps:
+            out.append(f"{s}: listed under \"local_only\" but it is a git project -> remove it from \"local_only\"")
+        elif not (base / "projects" / s).is_dir():
+            out.append(f"{s}: listed under \"local_only\" but projects/{s} is gone -> remove it from \"local_only\"")
+        else:
+            out.append(f"{s}: local only, no git ({why})")
+    out += out_bad
     for d in sorted((base / "projects").iterdir()) if (base / "projects").is_dir() else []:
         if d.is_dir() and not d.name.startswith(".") and d.name not in ps and d.name not in local \
                 and not (d / ".git").exists():
