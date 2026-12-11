@@ -244,7 +244,7 @@ if sys.version_info < (3, 14):
     del _n
 
 VERSION = "3"
-RELEASE = "1.8.18"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
+RELEASE = "1.8.20"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
 SRC = pathlib.Path(__file__).resolve().parent.parent          # the skeleton this script came with
 START = f"<!-- base-folder:start v{VERSION} -->"
 END = "<!-- base-folder:end -->"
@@ -1647,13 +1647,31 @@ def dup_sentences(text):
     return out
 
 
+FROZEN_STATUS = ("superseded", "archived")                # 1.8.19: history, not a live fact: no dup or size warning
+
+
+def frozen_page(text):
+    """True when the frontmatter status says the page is superseded or archived (1.8.19)."""
+    return fm_scalar(frontmatter(text), "status").lower() in FROZEN_STATUS
+
+
+def skip_size(text):
+    """1.8.20: a superseded or archived page, or one with a size_ok reason, is not split-checked."""
+    return frozen_page(text) or size_ok_page(text)
+
+
+def size_ok_page(text):
+    """True when the frontmatter has a non-empty size_ok reason, e.g. `size_ok: PDF source, built as one document` (1.8.20)."""
+    return bool(fm_scalar(frontmatter(text), "size_ok"))
+
+
 def dup_pairs(root, texts):
     """([(page A, page B, sentence count, first 8 words)] most shared first, duplicate sentence count) (1.8.6).
     One sentence on 3 pages counts once for each of the 3 pairs. Same skips as duplicate_facts."""
     seen = {}
     for p, t in sorted(texts.items(), key=lambda x: str(x[0])):
         r = rel(p, root)
-        if r in DUP_SKIP or "brain.py" in str((frontmatter(t) or {}).get("sources", "")):
+        if r in DUP_SKIP or frozen_page(t) or "brain.py" in str((frontmatter(t) or {}).get("sources", "")):
             continue
         for norm, start in dup_sentences(t).items():
             seen.setdefault(norm, (start, []))[1].append(r)
@@ -1983,7 +2001,7 @@ def lint(root):
     for p in wiki_pages(root):
         if rel(p, root) in GENERATED_PAGES or p == root / "wiki" / "index.md":   # 1.8.10: rebuilt by the program, not split by hand
             continue
-        if p.stat().st_size > WIKI_PAGE_WARN:
+        if p.stat().st_size > WIKI_PAGE_WARN and not skip_size(p.read_text(encoding="utf-8", errors="replace")):
             warns.append(f"{rel(p, root)}: {p.stat().st_size // 1000} KB, over {WIKI_PAGE_WARN // 1000} KB: split it")
     if (root / "README.md").is_file() and (root / "README.md").stat().st_size > README_WARN:
         warns.append(f"README.md: over {README_WARN // 1000} KB: keep the root README a short overview")
