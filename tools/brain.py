@@ -12081,9 +12081,8 @@ def vault_page(base):
     cur = read(p) or ""
     if cur.split("\n---\n", 1)[-1].strip() == body.strip():
         return False
-    write_generated(base, VAULT_PAGE, f"---\ntitle: Secrets in the vault\nsources: [brain.py vault]\nupdated: {today()}\n"
+    return write_generated(base, VAULT_PAGE, f"---\ntitle: Secrets in the vault\nsources: [brain.py vault]\nupdated: {today()}\n"
                                       f"scope: private\n---\n\n{body}")
-    return True
 
 
 GENERATED_STATE = ".brain/backups/generated.json"
@@ -12113,10 +12112,17 @@ def write_generated(base, r, text):
         if again == cur:
             break
         cur = again
+    else:                                    # still changing after 5 reads: someone is writing it now; skip this time
+        if (base / "progress").is_dir():
+            with open(base / "progress" / "agents.log", "a", encoding="utf-8") as f:
+                f.write(f"{dt.datetime.now().strftime('%Y-%m-%d %H:%M')} | brain.py | did not rewrite generated {r}: "
+                        f"it kept changing while read (a session is editing it); next run tries again\n")
+        return False
     write(p, text)
     st[r] = sha(text.encode())
     (base / GENERATED_STATE).parent.mkdir(parents=True, exist_ok=True)
     atomic_write(base / GENERATED_STATE, json.dumps(st, sort_keys=True) + "\n")
+    return True
 
 
 MIRROR_MAX = 5 * 1024 * 1024

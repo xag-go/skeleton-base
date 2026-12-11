@@ -73,10 +73,15 @@ def _run_tmp_root():
     work = _REAL_HOME / ".cache" / "work-tmp"
     root = (work / "skeleton-tests") if work.is_dir() else \
         pathlib.Path(tempfile.gettempdir()) / f"skb-runs-{os.getuid()}"      # per user: never a shared folder
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    st = os.lstat(root)
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
-        root = pathlib.Path(tempfile.mkdtemp(prefix="skb-runs-"))       # someone else's or open folder: a private one
+    private = None
+    try:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        st = os.lstat(root)
+        safe = stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o077
+    except OSError:
+        safe = False
+    if not safe:                                       # someone else's, open, a file or a dead link: a private one
+        root = private = pathlib.Path(tempfile.mkdtemp(prefix="skb-runs-"))
     for old in root.glob("run-*"):
         try:
             pid = int(old.name.split("-")[1])
@@ -91,10 +96,11 @@ def _run_tmp_root():
     run.mkdir()
     tempfile.tempdir = str(run)
     os.environ["TMPDIR"] = str(run)                     # brain.py and git children too
-    atexit.register(force_rmtree, run)
+    gone = private or run                               # a private fallback root goes too
+    atexit.register(force_rmtree, gone)
 
     def _bye(sig, frame):                               # unittest swallows SystemExit inside a test: leave now
-        force_rmtree(run)
+        force_rmtree(gone)
         os._exit(128 + sig)
     for sg in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         try:
@@ -4010,6 +4016,22 @@ class TidyTests(FileBase):
         self.assertEqual((self.base / r).read_text(), "v3\n")
         kept = list((self.base / B.TIDY_PUTBACK).rglob("gen-test.md"))
         self.assertTrue(kept and "HAND EDIT" in kept[0].read_text())
+
+    def test_generated_page_is_not_rewritten_while_a_session_keeps_saving_it(self):
+        r = "wiki/gen-busy.md"
+        B.write_generated(self.base, r, "v1\n")
+        real, n = B.read, [0]
+
+        def busy(path):
+            if str(path).endswith("gen-busy.md"):
+                n[0] += 1
+                return f"session save {n[0]}\n"
+            return real(path)
+        with mock.patch.object(B, "read", busy):
+            self.assertFalse(B.write_generated(self.base, r, "v2\n"))
+        self.assertEqual((self.base / r).read_text(), "v1\n")      # not overwritten
+        kept = [k.read_text() for k in (self.base / B.TIDY_PUTBACK).rglob("gen-busy.md")]
+        self.assertIn("session save 1\n", kept)
 
     def test_cited_raws_are_whole_paths(self):
         t = "sources: [raw/inbox/collected/a/note.md.bak, raw/inbox/collected/a/x.md]\n([raw](../raw/inbox/collected/a/y.md))"
