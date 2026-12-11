@@ -8375,13 +8375,17 @@ def backups_days(base):
 
 def backup_candidates(base, home, now, days):
     """[(path, folder)]: items older than DAYS in backups/ (base) and ~/skeleton-base-backups; the newest item of
-    each folder is never one of them (1.7.4)."""
+    each folder is never one of them (1.7.4). In .brain/backups only the connect-* folders count, and the newest
+    3 of them stay (1.8.22)."""
     out = []
-    for d in (pathlib.Path(base) / "backups", pathlib.Path(home) / BACKUPS_DIR):
+    b = pathlib.Path(base)
+    for d, keep, only in ((b / "backups", 1, ""), (pathlib.Path(home) / BACKUPS_DIR, 1, ""),
+                          (b / ".brain" / "backups", 3, "connect-")):
         if not d.is_dir():
             continue
-        items = sorted(d.iterdir(), key=lambda x: x.lstat().st_mtime, reverse=True)
-        for e in items[1:]:
+        items = sorted((x for x in d.iterdir() if x.name.startswith(only)), key=lambda x: x.lstat().st_mtime,
+                       reverse=True)
+        for e in items[keep:]:
             if now - e.lstat().st_mtime > days * 86400:
                 out.append((e, d))
     return out
@@ -9123,16 +9127,27 @@ def generated_state(base):
             for g in GENERATED_PAGES}
 
 
+STANDING_CONNECT = ("WARNING ", "Hermes reads the base's skills from its skills.external_dirs")
+
+
+def connect_news(log):
+    """The lines of an auto-connect run that report a change. Standing notices (a size WARNING, the Hermes skills
+    note) are printed again on every run: they are no news and no reason to build or commit (1.8.22)."""
+    return [l for l in log or [] if not str(l).startswith(STANDING_CONNECT)]
+
+
 def watch_once(base, commit=True, connect=True):
     """One pipeline run: auto-connect new tools, collect, then index + map + git commit if anything is new."""
     base = pathlib.Path(base).resolve()
     out = {"new": 0}
+    news = []
     gen_before = generated_state(base)
     if connect and is_connected(base):
         try:
             lg = autoconnect(base)
             if lg:
                 out["connect"] = lg
+            news = connect_news(lg)
         except (SystemExit, Exception) as e:              # never let auto-connect block the collect
             out["error"] = f"auto-connect: {e}"
     try:                                                  # tools without a dir setting: their copy in engines/
@@ -9197,17 +9212,17 @@ def watch_once(base, commit=True, connect=True):
                     out["filed"] = rep["filed"] + rep["unsorted"]
             except Exception as e:                        # filing never blocks the collect
                 out["error"] = f"file: {e}"
-        if new or out.get("connect") or touched:
+        if new or news or touched:
             with contextlib.redirect_stdout(io.StringIO()):
                 build_index(base, quiet=True)
                 build_map(base, quiet=True)
         gen_changed = [g for g, v in generated_state(base).items() if v != gen_before.get(g)]   # 1.7.4 pages
-        if (new or out.get("connect") or touched or filed_any or mirrored or gen_changed) and commit \
+        if (new or news or touched or filed_any or mirrored or gen_changed) and commit \
                 and (base / ".git").exists():
             per = ", ".join(f"{k} {v}" for k, v in sorted(last.get("per_source", {}).items()))
             msg = f"watch: collect {new} new" + (f" ({per})" if per else "") if new else \
                 ("watch: file" if touched else "watch: file (already known)" if filed_any else
-                 "watch: auto-connect" if out.get("connect") else "watch: mirror " + ", ".join(mirrored)
+                 "watch: auto-connect" if news else "watch: mirror " + ", ".join(mirrored)
                  if mirrored else "watch: generated pages")
             if touched:
                 msg += f", filed on {len(touched)} page(s)"
@@ -11298,7 +11313,7 @@ def vault_files(base, files, tool, root, undo=False, dry=False, what="the tool")
             (root / tool).mkdir(exist_ok=True); os.chmod(root / tool, 0o700)
             isdir = src.is_dir()
             mode = _vault_dir(src, dst) if isdir else _vault_one(src, dst)
-            entries[rel] = {"vault": str(dst), "tool": tool, "mode": oct(mode), "since": (e or {}).get("since") or today()}
+            entries[rel] = {"vault": str(dst), "tool": tool, "mode": oct(mode), "since": (e or {}).get("since") or today(), **({"expires": e["expires"]} if (e or {}).get("expires") else {})}
             if isdir:
                 entries[rel]["kind"] = "dir"
             n += 1
@@ -11684,6 +11699,35 @@ def vault_rows(base):
     return rows
 
 
+DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def vault_expires(base, path, date=None, clear=False):
+    """vault expires PATH YYYY-MM-DD [--clear]: record (or remove) when a vaulted secret runs out. Only the date
+    is stored, never the secret (1.8.22)."""
+    base = pathlib.Path(base).resolve()
+    p = pathlib.Path(os.path.expanduser(path))
+    p = pathlib.Path(os.path.abspath(str(p if p.is_absolute() else base / p)))
+    p = pathlib.Path(os.path.realpath(p.parent)) / p.name        # the path itself is a link: only its folder resolves
+    rel = p.relative_to(base).as_posix() if in_dir(p.parent, base) and p != base else None
+    entries = vault_entries(base)
+    if rel not in entries:
+        raise SystemExit(f"vault expires: {path} is not a vaulted path of this base (see `vault list`)")
+    if clear:
+        entries[rel].pop("expires", None)
+    else:
+        try:
+            dt.date.fromisoformat(date or "")
+        except ValueError:
+            raise SystemExit(f"vault expires: {date!r} is not a date (YYYY-MM-DD)")
+        if not DATE_RE.fullmatch(date):
+            raise SystemExit(f"vault expires: {date!r} is not a date (YYYY-MM-DD)")
+        entries[rel]["expires"] = date
+    _vault_save(base, entries)
+    vault_page(base)
+    return [f"{rel}: expires " + ("cleared" if clear else date)]
+
+
 def vault_page(base):
     """Write wiki/secrets.md (tool, path in the base, path in the vault) when it changed. Never contents."""
     base, home = pathlib.Path(base).resolve(), home_dir()
@@ -11695,15 +11739,17 @@ def vault_page(base):
     except SystemExit:
         root = "?"
     sl = lambda e: "/" if e.get("kind") == "dir" else ""
+    exp = lambda e: e["expires"] if isinstance(e.get("expires"), str) and DATE_RE.fullmatch(e["expires"]) \
+        else "not recorded"
     rows = "\n".join(f"| {e.get('tool', '?')} | `{rel}{sl(e)}` | "
-                     f"`{home_rel(pathlib.Path(e.get('vault', '')), home)}{sl(e)}` |"
+                     f"`{home_rel(pathlib.Path(e.get('vault', '')), home)}{sl(e)}` | {exp(e)} |"
                      for rel, e in sorted(entries.items()))
     body = (f"# Secrets in the vault\n\n{VAULT_MARK}\n\n"
             f"The secret files of the tools live outside the base in one vault: `{root}` (mode 700, one sub-folder "
             "per tool, never in git or Syncthing). The base keeps a link at the old path, so each tool finds its "
             "login where it always did. Move one in: `brain.py engine vault NAME` or `brain.py vault add PATH`; "
             "back: the same with `--undo`.\n\n"
-            + ("| tool | path in the base | path in the vault |\n|---|---|---|\n" + rows + "\n" if rows else
+            + ("| tool | path in the base | path in the vault | expires |\n|---|---|---|---|\n" + rows + "\n" if rows else
                "No secret is in the vault.\n"))
     cur = read(p) or ""
     if cur.split("\n---\n", 1)[-1].strip() == body.strip():
@@ -15753,14 +15799,16 @@ def main(argv):
         if cmd == "vault":
             if sub == "add" and len(rest) == 2:
                 log = vault_add(base, rest[1], undo, dry)
+            elif sub == "expires" and ("--clear" in flags and len(rest) == 2 or len(rest) == 3):
+                log = vault_expires(base, rest[1], rest[2] if len(rest) == 3 else None, "--clear" in flags)
             elif sub == "root" and len(rest) in (1, 2):
                 log = vault_set_root(base, rest[1] if len(rest) == 2 else None)
             elif sub == "list" and len(rest) == 1:
                 ent = vault_entries(base)
-                log = [f"vault: {vault_root(base)}"] + [f"{e.get('tool')}: {r} -> {e.get('vault')}"
+                log = [f"vault: {vault_root(base)}"] + [f"{e.get('tool')}: {r} -> {e.get('vault')}" + (f" (expires {e['expires']})" if e.get("expires") else "")
                                                          for r, e in sorted(ent.items())]
             else:
-                print("usage: vault add PATH [--undo] [--dry-run] | vault root [PATH] | vault list"); return 1
+                print("usage: vault add PATH [--undo] [--dry-run] | vault expires PATH YYYY-MM-DD|--clear | vault root [PATH] | vault list"); return 1
             print("\n".join(log)); return 0
         if cmd == "engine":
             if sub in ("adopt", "release", "mirror", "unmirror") and len(rest) != 2 or \

@@ -3475,6 +3475,24 @@ class FileTests(FileBase):
         self.assertEqual(filed["raws"][raw]["pages"], ["wiki/index.md"])
         self.assertIn("file: 0 item(s)", self.run_file().stdout, "nothing twice")
 
+    def test_two_idle_watch_runs_make_no_commit(self):
+        """1.8.22: a run that found nothing new must not commit (run-log lines and sha churn are no reason)."""
+        self.write(self.home, ".claude/CLAUDE.md", "# my rules\n")
+        self.write(self.home, ".claude.json", "{}\n")
+        self.write(self.home, ".codex/AGENTS.md", "# big rules\n" + "x" * 20000 + "\n")   # standing size WARNING
+        self.write(self.home, ".codex/config.toml", "")
+        self.ok("connect")
+        subprocess.run(["git", "init", "-q"], cwd=self.base)
+        git(self.base, "add", "-A")
+        git(self.base, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "start")
+        for _ in range(2):                                    # settle: first runs may adopt/connect for real
+            self.ok("watch", "--once", "--base", self.base)
+        n = git(self.base, "rev-list", "--count", "HEAD").strip()
+        for _ in range(2):
+            r = self.ok("watch", "--once", "--base", self.base)
+        self.assertEqual(git(self.base, "rev-list", "--count", "HEAD").strip(), n,
+                         git(self.base, "log", "--stat", "-3") + r.stdout)
+
     def test_watch_commits_the_bookkeeping_of_known_items(self):
         subprocess.run(["git", "init", "-q"], cwd=self.base)
         git(self.base, "add", "-A")
@@ -4961,6 +4979,22 @@ class VaultTests(ToolHome):
     def git_status(self):
         return subprocess.run(["git", "-C", str(self.base), "status", "--porcelain", "--ignored=no", "-uall"],
                               capture_output=True, text=True).stdout
+
+    def test_vault_expires_column_and_setter(self):
+        self.write(self.base, "data/app/x.token", "TOP-SECRET-9\n")
+        self.ok_env("vault", "add", "data/app/x.token", "--base", str(self.base))
+        page = lambda: (self.base / "wiki/secrets.md").read_text()
+        self.assertIn("| tool | path in the base | path in the vault | expires |", page())
+        self.assertRegex(page(), r"data/app/x\.token`.*\| not recorded \|")
+        self.ok_env("vault", "expires", "data/app/x.token", "2027-03-01", "--base", str(self.base))
+        self.assertRegex(page(), r"data/app/x\.token`.*\| 2027-03-01 \|")
+        self.assertNotIn("TOP-SECRET-9", page())
+        for bad in ("2027-13-01", "tomorrow", "2027-3-1"):
+            self.assertNotEqual(self.hb("vault", "expires", "data/app/x.token", bad, "--base", str(self.base)).returncode, 0, bad)
+        self.assertNotEqual(self.hb("vault", "expires", "data/nope", "2027-03-01", "--base", str(self.base)).returncode, 0)
+        self.assertIn("expires 2027-03-01", self.ok_env("vault", "list", "--base", str(self.base)).stdout)
+        self.ok_env("vault", "expires", "data/app/x.token", "--clear", "--base", str(self.base))
+        self.assertRegex(page(), r"data/app/x\.token`.*\| not recorded \|")
 
     def test_vault_add_doctor_errors_and_vault_root(self):
         tok = self.write(self.base, "data/app/x.token", "SECRET-VALUE t\n")
@@ -7097,6 +7131,23 @@ class Release174Tests(unittest.TestCase):
         self.assertIn("removed", (self.base / B.PRUNE_LOG).read_text())
         self.assertEqual(B.prune_backups(self.base, self.home, now=now), [], "once a day")
         self.assertIn("next prune", B.prune_preview_row(self.base, self.home)[1])
+
+    def test_old_connect_backups_in_brain_go_but_the_newest_3_stay(self):
+        now = time.time()
+        bd = self.base / ".brain" / "backups"
+        bd.mkdir(parents=True)
+        for i, age in enumerate((100, 90, 80, 70, 5)):         # all but the last are older than 30 days
+            d = bd / f"connect-2026010{i}-000000-1"
+            d.mkdir(); (d / "f").write_text("x")
+            os.utime(d, (now - age * 86400,) * 2)
+        (bd / "weekly.json").write_text("{}")                  # other files there are never touched
+        os.utime(bd / "weekly.json", (now - 200 * 86400,) * 2)
+        gone = B.prune_backups(self.base, self.home, now=now)
+        self.assertEqual(sorted(pathlib.Path(g).name for g in gone),
+                         ["connect-20260100-000000-1", "connect-20260101-000000-1"])
+        self.assertEqual(sorted(x.name for x in bd.iterdir() if x.name not in ("prune.json", "prune.log")),
+                         ["connect-20260102-000000-1", "connect-20260103-000000-1",
+                          "connect-20260104-000000-1", "weekly.json"])
 
     def test_sessions_page_lists_titles_newest_first_without_transcript_text(self):
         pdir = self.home / ".claude" / "projects" / "-code-app"
