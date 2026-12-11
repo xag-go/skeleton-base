@@ -1647,11 +1647,11 @@ def dup_sentences(text):
     return out
 
 
-FROZEN_STATUS = ("superseded", "archived")                # 1.8.19: history, not a live fact: no dup or size warning
+FROZEN_STATUS = ("superseded", "archived")                # 1.8.20: history, not a live fact: no dup or size warning
 
 
 def frozen_page(text):
-    """True when the frontmatter status says the page is superseded or archived (1.8.19)."""
+    """True when the frontmatter status says the page is superseded or archived (1.8.20)."""
     return fm_scalar(frontmatter(text), "status").lower() in FROZEN_STATUS
 
 
