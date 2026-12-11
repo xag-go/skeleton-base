@@ -3497,6 +3497,8 @@ class FileTests(FileBase):
         r = self.ok("watch", "--once", "--base", self.base)
         self.assertGreater(int(git(self.base, "rev-list", "--count", "HEAD").strip()), int(n),
                            "a real auto-connect must still commit: " + r.stdout)
+        self.assertIn("gemini", r.stdout.lower())
+        self.assertIn("gemini", git(self.base, "show", "--stat", "--format=%s", "HEAD").lower())
 
     def test_watch_commits_the_bookkeeping_of_known_items(self):
         subprocess.run(["git", "init", "-q"], cwd=self.base)
@@ -4493,6 +4495,8 @@ class EverythingInBaseTests(ToolHome):
         self.git(sep, "init", "-q", "--separate-git-dir", str(self.base / "worktrees/solo.git"))
         self.assertFalse(B.is_linked_worktree(sep))
         self.assertTrue(B.is_linked_worktree(self.base / "projects/lib-rv-7"))
+        self.git(lib, "worktree", "add", "-q", str(self.base / "projects/lib-wt "), "-b", "wt-space")
+        self.assertTrue(B.is_linked_worktree(self.base / "projects/lib-wt "))   # git keeps a trailing space
         (self.base / "projects/notes-only").mkdir()
         (self.base / "projects/stray").mkdir()
         (self.base / "projects.json").write_text(json.dumps({"local_only": {"notes-only": "a report, no code",

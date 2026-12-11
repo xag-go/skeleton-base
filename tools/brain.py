@@ -13425,8 +13425,8 @@ def is_linked_worktree(d):
     """True when folder D is a linked worktree of another repo (its .git is a file `gitdir: .../worktrees/X`), e.g. a
     team's projects/<repo>-rv-<N> folder: not a project of its own (its main repo lists it under `worktrees`)."""
     g = pathlib.Path(d) / ".git"
-    m = re.match(r"gitdir:\s*(.+)", (read(g) or "").strip()) if g.is_file() else None
-    gd = pathlib.Path(d) / m.group(1).strip() if m else None   # an absolute gitdir replaces the left side
+    m = re.match(r"gitdir: (.+)", (read(g) or "").split("\n", 1)[0].rstrip("\r")) if g.is_file() else None
+    gd = pathlib.Path(d) / m.group(1) if m else None   # spaces kept as git keeps them; an absolute gitdir wins
     return bool(gd) and (gd / "commondir").is_file()  # a --separate-git-dir repo has no commondir
 
 
