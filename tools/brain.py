@@ -1665,13 +1665,14 @@ def size_ok_page(text):
     return bool(fm_scalar(frontmatter(text), "size_ok"))
 
 
-def dup_pairs(root, texts):
+def dup_pairs(root, texts, skip_frozen=False):
     """([(page A, page B, sentence count, first 8 words)] most shared first, duplicate sentence count) (1.8.6).
-    One sentence on 3 pages counts once for each of the 3 pairs. Same skips as duplicate_facts."""
+    One sentence on 3 pages counts once for each of the 3 pairs. Same skips as duplicate_facts; with skip_frozen
+    (lint, 1.8.20) superseded/archived pages are skipped too (consolidate still sees them)."""
     seen = {}
     for p, t in sorted(texts.items(), key=lambda x: str(x[0])):
         r = rel(p, root)
-        if r in DUP_SKIP or frozen_page(t) or "brain.py" in str((frontmatter(t) or {}).get("sources", "")):
+        if r in DUP_SKIP or (skip_frozen and frozen_page(t)) or "brain.py" in str((frontmatter(t) or {}).get("sources", "")):
             continue
         for norm, start in dup_sentences(t).items():
             seen.setdefault(norm, (start, []))[1].append(r)
@@ -1690,7 +1691,7 @@ def dup_pairs(root, texts):
 def duplicate_facts(root, texts):
     """One warning per page pair that shares 12+ word sentences: a fact has ONE page, others link it (1.8.5, grouped 1.8.6).
     Skipped: generated pages (sources name brain.py), wiki/log.md, wiki/sessions.md, wiki/index.md."""
-    rows, sentences = dup_pairs(root, texts)
+    rows, sentences = dup_pairs(root, texts, skip_frozen=True)
     out = []
     for a, b, n, start in rows[:DUP_MAX_LINES]:
         out.append(f"duplicate facts on {a} and {b}: {n} sentence(s), e.g. \"{start} ...\"")

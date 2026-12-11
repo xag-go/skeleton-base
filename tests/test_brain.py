@@ -7194,6 +7194,7 @@ class Release174Tests(unittest.TestCase):
                 B.lint(self.base)
             return err.getvalue()
         self.assertNotIn("over 30 KB", lint_err("superseded"))
+        self.assertNotIn("over 30 KB", lint_err("archived"))
         self.assertIn("over 30 KB", lint_err("live"))
 
     def test_lint_size_ok_reason_skips_size_check_empty_still_warns(self):
@@ -8832,6 +8833,21 @@ class NoDupTests(HomeBase):
         dups = [l for l in err.splitlines() if "duplicate facts on" in l]
         self.assertEqual(len(dups), 1, err)
         self.assertIn("wiki/projects/old.md", dups[0])
+        # archived is skipped the same way
+        self.write(self.base, "wiki/projects/old.md", old.replace("status: superseded\n", "status: archived\n"))
+        self.ok("index")
+        rc, err = self.lint_text()
+        self.assertFalse([l for l in err.splitlines() if "duplicate facts on" in l], err)
+        # a size_ok reason does not hide duplicate facts
+        self.write(self.base, "wiki/projects/old.md", old.replace("status: superseded\n", "size_ok: one PDF source\n"))
+        self.ok("index")
+        rc, err = self.lint_text()
+        self.assertEqual(len([l for l in err.splitlines() if "duplicate facts on" in l]), 1, err)
+        # consolidate (dup_pairs without skip_frozen) still sees the superseded page
+        (self.base / "wiki" / "projects" / "old.md").write_text(old)
+        texts = {p: p.read_text() for p in (self.base / "wiki" / "projects").glob("*.md")}
+        self.assertEqual(len(B.dup_pairs(self.base, texts)[0]), 1)
+        self.assertEqual(len(B.dup_pairs(self.base, texts, skip_frozen=True)[0]), 0)
 
     def test_lint_dup_output_is_capped_by_page_pair(self):
         names = [f"p{i}" for i in range(7)]  # 7 pages = 21 pairs, one shared sentence per pair
