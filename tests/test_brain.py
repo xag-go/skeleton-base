@@ -67,7 +67,7 @@ def force_rmtree(path):
 
 def _run_tmp_root():
     """2026-12-11 (EDQUOT on the /tmp tmpfs): every temp dir of this run goes under ONE run folder, removed at exit
-    and on SIGTERM/SIGHUP/SIGINT; on a host with ~/.cache/work-tmp (FAIDY's rule) that folder lives there, not in
+    and on SIGTERM/SIGHUP/SIGINT; on a host with ~/.cache/work-tmp that folder lives there, not in
     /tmp. A run that was killed -9 leaves its folder: the next run removes run folders whose process is gone."""
     import atexit, signal
     work = _REAL_HOME / ".cache" / "work-tmp"
