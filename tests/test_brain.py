@@ -4993,7 +4993,7 @@ class VaultTests(ToolHome):
             self.assertNotEqual(self.hb("vault", "expires", "data/app/x.token", bad, "--base", str(self.base)).returncode, 0, bad)
         self.assertNotEqual(self.hb("vault", "expires", "data/nope", "2027-03-01", "--base", str(self.base)).returncode, 0)
         self.assertIn("expires 2027-03-01", self.ok_env("vault", "list", "--base", str(self.base)).stdout)
-        for extra in (("--dry-run",), ("--undo",)):
+        for extra in (("--dry-run",), ("--undo",), ("--dry-run=true",), ("--bogus",)):
             self.assertNotEqual(self.hb("vault", "expires", "data/app/x.token", "2027-04-01", *extra, "--base", str(self.base)).returncode, 0)
         self.assertNotEqual(self.hb("vault", "expires", "data/app/x.token", "2027-04-01", "--clear", "--base", str(self.base)).returncode, 0)
         self.assertRegex(page(), r"\| 2027-03-01 \|")

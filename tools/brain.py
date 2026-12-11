@@ -15802,7 +15802,7 @@ def main(argv):
         if cmd == "vault":
             if sub == "add" and len(rest) == 2:
                 log = vault_add(base, rest[1], undo, dry)
-            elif sub == "expires" and not dry and not undo and ("--clear" in flags and len(rest) == 2
+            elif sub == "expires" and not (flags - {"--clear"} - {x for x in flags if isinstance(x, tuple) and x[0] == "--base"}) and ("--clear" in flags and len(rest) == 2
                                                                 or "--clear" not in flags and len(rest) == 3):
                 log = vault_expires(base, rest[1], rest[2] if len(rest) == 3 else None, "--clear" in flags)
             elif sub == "root" and len(rest) in (1, 2):
