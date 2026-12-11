@@ -65,6 +65,42 @@ def force_rmtree(path):
         print(f"force_rmtree: could not remove {path}", file=sys.stderr)
 
 
+def _run_tmp_root():
+    """2026-12-11 (EDQUOT on the /tmp tmpfs): every temp dir of this run goes under ONE run folder, removed at exit
+    and on SIGTERM/SIGHUP/SIGINT; on a host with ~/.cache/work-tmp (FAIDY's rule) that folder lives there, not in
+    /tmp. A run that was killed -9 leaves its folder: the next run removes run folders whose process is gone."""
+    import atexit, signal
+    work = _REAL_HOME / ".cache" / "work-tmp"
+    root = (work / "skeleton-tests") if work.is_dir() else pathlib.Path(tempfile.gettempdir()) / "skb-runs"
+    root.mkdir(parents=True, exist_ok=True)
+    for old in root.glob("run-*"):
+        try:
+            pid = int(old.name.split("-")[1])
+            os.kill(pid, 0)
+        except (ValueError, IndexError):
+            continue
+        except ProcessLookupError:
+            force_rmtree(old)
+        except PermissionError:
+            pass
+    run = root / f"run-{os.getpid()}-{int(time.time())}"
+    run.mkdir()
+    tempfile.tempdir = str(run)
+    os.environ["TMPDIR"] = str(run)                     # brain.py and git children too
+    atexit.register(force_rmtree, run)
+
+    def _bye(sig, frame):                               # unittest swallows SystemExit inside a test: leave now
+        force_rmtree(run)
+        os._exit(128 + sig)
+    for sg in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        try:
+            signal.signal(sg, _bye)
+        except (ValueError, OSError):
+            pass
+    return run
+
+
+_RUN_TMP = _run_tmp_root()
 _ISOLATED_HOME = tempfile.TemporaryDirectory(prefix="skb-home-")    # a test never sees the real home
 # 1.8.15: in-process tests too (brain_module(), Connector): HOME itself points at the fake home for the whole run, so
 # home_dir() and ~ can never reach the real ~/.agents/skills (a link to the live base's skills: a test wrote base-x there).
@@ -3513,6 +3549,48 @@ class FileTests(FileBase):
                          "", "the manifest of the noop item is in git, so a clone does not see it as NEW")
         self.assertIn(raw, git(self.base, "show", "HEAD:.brain/manifest.json"))
 
+    def test_watch_never_commits_a_page_another_session_left_uncommitted(self):
+        """B2 (2026-12-11): watch files a line on a page a session is still editing: the page is not committed
+        (the session commits it), the session's half-done edit and its staged file stay as they are."""
+        subprocess.run(["git", "init", "-q"], cwd=self.base)
+        git(self.base, "add", "-A")
+        git(self.base, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "start")
+        pg = self.base / "wiki/projects/project-alpha.md"
+        pg.write_text(pg.read_text() + "\nSESSION HALF-DONE EDIT\n")
+        (self.base / "notes-staged.md").write_text("staged by a session\n")
+        git(self.base, "add", "notes-staged.md")
+        collected_item(self.base, "kilo", "~/.local/share/kilo/memory/a/project.md",
+                       "# Project Alpha\n\nProject Alpha needs a privacy page before launch.\n")
+        r = self.hb("watch", "--once", "--no-connect", "--base", self.base)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("watch:", git(self.base, "log", "-1", "--format=%s"))
+        files = git(self.base, "show", "--name-only", "--format=", "HEAD").split()
+        self.assertNotIn("wiki/projects/project-alpha.md", files)
+        self.assertNotIn("notes-staged.md", files)
+        self.assertNotIn(".brain/filed.json", files, "bookkeeping waits with its page: no 'filed' without the line")
+        self.assertIn("SESSION HALF-DONE EDIT", pg.read_text())
+        self.assertIn("privacy page", pg.read_text(), "the line is still filed on the page")
+        self.assertEqual(git(self.base, "diff", "--cached", "--name-only").split(), ["notes-staged.md"])
+
+    def test_filing_keeps_a_session_edit_saved_while_it_runs(self):
+        """2026-12-11: filing read the page, then wrote its own copy back; a session save in between was lost."""
+        pg = self.base / "wiki/projects/project-alpha.md"
+        collected_item(self.base, "kilo", "~/.local/share/kilo/memory/a/project.md",
+                       "# Project Alpha\n\nProject Alpha needs a privacy page before launch.\n")
+        real, done = B.read, []
+
+        def racing_read(path):
+            t = real(path)
+            if pathlib.Path(path) == pg and not done:
+                done.append(1)
+                pg.write_text(t + "\nSESSION SAVED MEANWHILE\n")
+            return t
+        with mock.patch.object(B, "read", racing_read):
+            B.file_items(self.base, quiet=True)
+        text = pg.read_text()
+        self.assertIn("SESSION SAVED MEANWHILE", text)
+        self.assertIn("privacy page", text)
+
     def test_page_prose_is_never_rewritten(self):
         before = self.page("projects/project-alpha.md")
         collected_item(self.base, "kilo", "~/.local/share/kilo/memory/a/project.md",
@@ -3728,10 +3806,20 @@ if mode == "raw-edit":           # the harness edits an EXISTING collected memor
     mode = "merge"
 if mode == "break-cheap":
     mode = "break" if model == "haiku" else "merge"
+if mode == "session-other":      # another session edits another page and creates a page during the run, then it fails
+    pathlib.Path(os.environ["FAKE_OTHER"]).write_text(os.environ["FAKE_OTHER_TEXT"])
+    pathlib.Path(os.environ["FAKE_NEWPAGE"]).write_text(os.environ["FAKE_OTHER_TEXT"])
+    mode = "break"
 m = re.search(r"current folder: (wiki/\S+?\.md)\.", prompt) or re.search(r"inbox page (wiki/\S+?\.md) ", prompt)
 p = pathlib.Path(m.group(1))
 t = p.read_text()
-if mode == "break":
+if mode == "session-same":       # another session adds a line to the SAME page during the run, then it fails
+    t = t + "\nSESSION LINE kept somewhere\n"
+    p.write_text(t)
+    mode = "break"
+if mode == "delete":
+    p.unlink()
+elif mode == "break":
     p.write_text(t.split("---\n", 2)[-1])
 elif mode == "outside":
     pathlib.Path("hot.md").write_text("changed\n")
@@ -3856,6 +3944,144 @@ class TidyTests(FileBase):
             self.assertEqual(self.page("projects/project-alpha.md"), before, mode)
             log = (self.base / ".brain/tidy.log").read_text()
             self.assertIn(why, log, mode)
+
+    def test_failed_run_never_reverts_or_deletes_other_sessions_pages(self):
+        """B1 (2026-12-11): a put-back restores only the page tidy worked on; another session's edit of another
+        page, and a page it created during the run, stay as they are."""
+        self.alpha_lines(5)
+        before = self.page("projects/project-alpha.md")
+        other, newp = self.base / "wiki/people/someone.md", self.base / "wiki/people/brand-new.md"
+        other.parent.mkdir(parents=True, exist_ok=True)
+        other.write_text("---\ntitle: Someone\nsources: []\nupdated: 2026-11-11\nscope: private\n---\nold\n")
+        sess = "---\ntitle: Someone\nsources: []\nupdated: 2026-11-12\nscope: private\n---\nSESSION EDIT\n"
+        r = self.tidy("--force", code=0, mode="session-other",
+                      extra={"FAKE_OTHER": str(other), "FAKE_NEWPAGE": str(newp), "FAKE_OTHER_TEXT": sess})
+        self.assertIn("put back", r.stdout)
+        self.assertEqual(self.page("projects/project-alpha.md"), before)
+        self.assertEqual(other.read_text(), sess, "another session's edit is never rolled back")
+        self.assertTrue(newp.is_file(), "a page another session created is never deleted")
+
+    def test_failed_run_keeps_a_copy_of_what_it_overwrites_and_says_so(self):
+        self.alpha_lines(5)
+        before = self.page("projects/project-alpha.md")
+        r = self.tidy("--force", code=0, mode="session-same")
+        self.assertIn("put back", r.stdout)
+        self.assertEqual(self.page("projects/project-alpha.md"), before)
+        saved = list((self.base / ".brain/backups/tidy-putback").rglob("project-alpha.md"))
+        self.assertTrue(saved and any("SESSION LINE" in x.read_text() for x in saved), saved)
+        self.assertIn("tidy-putback", (self.base / "progress/agents.log").read_text())
+
+    def test_failed_run_brings_back_a_page_the_harness_deleted(self):
+        self.alpha_lines(5)
+        before = self.page("projects/project-alpha.md")
+        r = self.tidy("--force", code=0, mode="delete")
+        self.assertIn("put back", r.stdout)
+        self.assertEqual(self.page("projects/project-alpha.md"), before)
+
+    def test_commit_only_never_touches_what_a_session_staged_and_stops_when_git_cannot_tell(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.base)
+        git(self.base, "add", "-A"); git(self.base, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                         "commit", "-qm", "start")
+        a, b = self.base / "wiki/index.md", self.base / "maps/robot.txt"
+        b.parent.mkdir(exist_ok=True)
+        a.write_text(a.read_text() + "\nsession staged this\n")
+        git(self.base, "add", "wiki/index.md")                    # a session staged it after the robot's run began
+        b.write_text("robot\n")
+        self.assertEqual(B.commit_only(self.base, ["wiki/index.md", "maps"], "robot", "r", "r@localhost", None), [],
+                         "git could not tell whose work is there: nothing is committed")
+        got = B.commit_only(self.base, ["wiki/index.md", "maps"], "robot", "r", "r@localhost", set())
+        self.assertEqual(got, ["maps/robot.txt"])
+        self.assertEqual(git(self.base, "diff", "--cached", "--name-only").split(), ["wiki/index.md"],
+                         "the session's staging is kept exactly")
+        self.assertIn("session staged this", git(self.base, "diff", "--cached"))
+        self.assertEqual(git(self.base, "status", "--porcelain", "--", "maps").strip(), "")
+
+    def test_cited_raws_are_whole_paths(self):
+        t = "sources: [raw/inbox/collected/a/note.md.bak, raw/inbox/collected/a/x.md]\n([raw](../raw/inbox/collected/a/y.md))"
+        self.assertEqual(B.cited_raws(t), {"raw/inbox/collected/a/note.md.bak", "raw/inbox/collected/a/x.md",
+                                           "raw/inbox/collected/a/y.md"})
+        self.assertNotIn("raw/inbox/collected/a/note.md", B.cited_raws(t))
+
+    def test_inbox_ownership_is_the_frontmatter_sources_not_prose(self):
+        job = {"page": B.UNSORTED, "bullets": ["- 2026-11-11 codex x: a fact ([raw](../raw/inbox/collected/c/f.md))"]}
+        fm = "---\ntitle: P\nsources: [raw/inbox/collected/c/f.md]\nupdated: 2026-11-11\nscope: private\n---\n"
+        prose = ("---\ntitle: Q\nsummary: about raw/inbox/collected/c/f.md\nsources: []\nupdated: 2026-11-11\n"
+                 "scope: private\n---\nsee raw/inbox/collected/c/f.md\n")
+        block = "---\ntitle: R\nsources:\n# from the inbox\n  - raw/inbox/collected/c/f.md\nupdated: 2026-11-11\n---\n"
+        got = B.tidy_pages(job, {}, {"wiki/p.md": fm + "x\n", "wiki/q.md": prose, "wiki/r.md": block})
+        self.assertEqual(got, {B.UNSORTED, "wiki/p.md", "wiki/r.md"})
+
+    def test_commit_only_takes_file_names_literally(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.base)
+        git(self.base, "add", "-A"); git(self.base, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                         "commit", "-qm", "start")
+        (self.base / "maps").mkdir(exist_ok=True)
+        (self.base / "maps/notes1.md").write_text("a session's file\n")
+        (self.base / "maps/notes[1].md").write_text("robot\n")       # as a glob, this name also matches notes1.md
+        (self.base / "wiki/odd\rname.md").write_text("x\n")
+        got = B.commit_only(self.base, ["maps/notes[1].md"], "robot", "r", "r@localhost", set())
+        self.assertEqual(got, ["maps/notes[1].md"])
+        self.assertEqual(git(self.base, "show", "--name-only", "--format=", "HEAD").split(), ["maps/notes[1].md"])
+        self.assertIn("wiki/odd\rname.md", B.git_changed(self.base))
+
+    def test_a_locked_index_update_is_queued_and_finished_later(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.base)
+        git(self.base, "add", "-A"); git(self.base, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                         "commit", "-qm", "start")
+        m = self.base / "maps/robot.txt"
+        m.parent.mkdir(exist_ok=True)
+        m.write_text("one\n")
+        lock = self.base / ".git/index.lock"
+        lock.write_text("")                                         # another git command holds the index
+        try:
+            with mock.patch.object(B.time, "sleep", lambda s: None):
+                self.assertEqual(B.commit_only(self.base, ["maps"], "robot", "r", "r@localhost", set()),
+                                 ["maps/robot.txt"])
+        finally:
+            lock.unlink()
+        self.assertEqual(len(list((self.base / B.INDEX_SYNC).glob("*.json"))), 1)
+        self.assertIn("maps/robot.txt", git(self.base, "diff", "--cached", "--name-only"), "index still old")
+        B.pending_index_sync(self.base)
+        self.assertEqual(list((self.base / B.INDEX_SYNC).glob("*.json")), [])
+        self.assertEqual(git(self.base, "status", "--porcelain").strip(), "")
+
+    def test_sync_index_keeps_a_session_staging_and_updates_untouched_entries(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.base)
+        git(self.base, "add", "-A"); git(self.base, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                         "commit", "-qm", "start")
+        m = self.base / "maps/robot.txt"
+        m.parent.mkdir(exist_ok=True)
+        m.write_text("one\n")
+        old = git(self.base, "rev-parse", "HEAD").strip()
+        self.assertEqual(B.commit_only(self.base, ["maps"], "robot", "r", "r@localhost", set()), ["maps/robot.txt"])
+        self.assertEqual(git(self.base, "status", "--porcelain").strip(), "")
+        self.assertNotEqual(git(self.base, "rev-parse", "HEAD").strip(), old)
+
+    def test_commit_takes_only_tidys_own_pages_never_other_sessions_work(self):
+        """B2 (2026-12-11, commit 1f638549 swept 127 files): tidy commits only the pages it merged, never a page
+        another session left uncommitted, never a new file of another session."""
+        subprocess.run(["git", "init", "-q"], cwd=self.base)
+        git(self.base, "add", "-A"); git(self.base, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                         "commit", "-qm", "start")
+        self.alpha_lines(5)
+        git(self.base, "add", "-A"); git(self.base, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                         "commit", "-qm", "lines")
+        other = self.base / "wiki/people/half-done.md"
+        other.parent.mkdir(parents=True, exist_ok=True)
+        other.write_text("---\ntitle: Half\nsources: []\nupdated: 2026-11-11\nscope: private\n---\nwip\n")
+        course = self.base / "wiki/courses/big.pdf"
+        course.parent.mkdir(parents=True, exist_ok=True)
+        course.write_bytes(b"%PDF session file")
+        r = self.tidy(code=0)
+        self.assertIn("1 page(s) merged", r.stdout)
+        files = git(self.base, "show", "--name-only", "--format=", "HEAD").split()
+        self.assertIn("wiki/projects/project-alpha.md", files)
+        self.assertNotIn("wiki/people/half-done.md", files)
+        self.assertNotIn("wiki/courses/big.pdf", files)
+        st = git(self.base, "status", "--porcelain", "--untracked-files=all")
+        self.assertIn("?? wiki/people/half-done.md", st)
+        self.assertIn("?? wiki/courses/big.pdf", st)
+        self.assertEqual(git(self.base, "diff", "--cached", "--name-only"), "", "the shared index is left clean")
 
     def test_a_page_failing_on_both_models_is_skipped_until_its_lines_change(self):
         self.alpha_lines(5)
@@ -8069,6 +8295,42 @@ class Release177Tests(unittest.TestCase):
         self.assertIn("INFO empty layout folder: apps/", txt)
         self.assertIn("INFO empty layout folder: wiki/daily/", txt)
         self.assertNotIn("data/", txt)
+
+    def test_claims_files_of_the_layout_protect_a_worktree(self):
+        wt = self.tmp / "wt"
+        wt.mkdir()
+        self.assertFalse(B.claimed(self.base, "repo", "wt", "b", wt))
+        notes = self.tmp / "board-notes.json"
+        notes.write_text(json.dumps([{"worktree": str(wt), "branch": "b", "text": "busy"}]))
+        (self.base / ".brain").mkdir(exist_ok=True)
+        lay = self.base / ".brain/layout.json"
+        d = json.loads(lay.read_text()) if lay.exists() else {}
+        lay.write_text(json.dumps(dict(d, claims_files=[str(notes)])))
+        self.assertTrue(B.claimed(self.base, "repo", "wt", "b", wt))
+        self.assertFalse(B.claimed(self.base, "repo", "other", "c", self.tmp / "other"))
+        notes.write_text("{broken")
+        self.assertTrue(B.claimed(self.base, "repo", "other", "c", self.tmp / "other"), "unreadable: keep all")
+        notes.write_text("")
+        self.assertTrue(B.claimed(self.base, "repo", "other", "c", self.tmp / "other"), "empty: keep all")
+        notes.unlink()
+        self.assertTrue(B.claimed(self.base, "repo", "other", "c", self.tmp / "other"), "missing: keep all")
+        lay.write_text("{truncated")
+        self.assertTrue(B.claimed(self.base, "repo", "other", "c", self.tmp / "other"), "broken layout: keep all")
+        lay.write_text("")
+        self.assertTrue(B.claimed(self.base, "repo", "other", "c", self.tmp / "other"), "empty layout: keep all")
+        notes.write_text(json.dumps([{"worktree": str(wt)}]))
+        lay.write_text(json.dumps({"claims_files": str(notes)}))
+        self.assertTrue(B.claimed(self.base, "repo", "wt", "b", wt), "a single path string works too")
+        for odd in (3, False, 0, {}, "", None):
+            lay.write_text(json.dumps({"claims_files": odd}))
+            self.assertTrue(B.claimed(self.base, "repo", "other", "c", self.tmp / "other"), f"odd {odd!r}: keep all")
+        lay.write_text(json.dumps({"claims_files": [str(notes)]}))
+        notes.write_text(json.dumps([{"worktree": "bad\u0000path"}]))
+        self.assertTrue(B.claimed(self.base, "repo", "other", "c", self.tmp / "other"), "bad claim path: keep all")
+        lay.write_bytes(b'{"claims_files": ["\xff"]}')
+        self.assertTrue(B.claimed(self.base, "repo", "other", "c", self.tmp / "other"), "bad UTF-8 layout: keep all")
+        lay.write_text(json.dumps({"claims_files": []}))
+        self.assertFalse(B.claimed(self.base, "repo", "other", "c", self.tmp / "other"), "an empty list: no claims")
 
     def test_agents_block_holds_the_parallel_sessions_rule(self):
         t = (self.base / "AGENTS.md").read_text()
