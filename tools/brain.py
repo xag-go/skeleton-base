@@ -1652,7 +1652,7 @@ FROZEN_STATUS = ("superseded", "archived")                # 1.8.20: history, not
 
 def frozen_page(text):
     """True when the frontmatter status says the page is superseded or archived (1.8.20)."""
-    return fm_scalar(frontmatter(text), "status").lower() in FROZEN_STATUS
+    return fm_scalar(frontmatter(text), "status") in FROZEN_STATUS     # exact, like the status validator
 
 
 def skip_size(text):

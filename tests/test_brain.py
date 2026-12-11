@@ -7195,6 +7195,7 @@ class Release174Tests(unittest.TestCase):
             return err.getvalue()
         self.assertNotIn("over 30 KB", lint_err("superseded"))
         self.assertNotIn("over 30 KB", lint_err("archived"))
+        self.assertIn("over 30 KB", lint_err("Archived"), "an invalid status value is not a frozen page")
         self.assertIn("over 30 KB", lint_err("live"))
 
     def test_lint_size_ok_reason_skips_size_check_empty_still_warns(self):
