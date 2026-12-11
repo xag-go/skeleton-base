@@ -11555,7 +11555,7 @@ def _gate_fake_json(data):
 def is_gate_fake(path):
     """True only when the CONTENT of PATH is a vault-gate fake: a regular file (not a link, opened without following
     one), at most 64 KiB. JSON: a codex auth.json as the gate writes it (_gate_fake_json). Any other text: every
-    non-empty value (after "=", or the whole line; an inline " #" comment does not count) contains "FAKE". Registry
+    non-empty value (after "=" or ":", or the whole line; an inline " #" comment does not count) contains "FAKE". Registry
     metadata (fake=true) is not enough. Never prints or returns the content."""
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
@@ -11585,8 +11585,9 @@ def is_gate_fake(path):
         line = line.strip()
         if not line or line.startswith("#"):
             continue
-        v = line.split("=", 1)[1] if "=" in line else line
-        vals.append(re.split(r"\s#", v, 1)[0].strip())
+        sep = "=" if "=" in line else ":" if ":" in line else None    # KEY=value, key: value, or a bare value
+        v = line.split(sep, 1)[1] if sep else line
+        vals.append(re.split(r"\s#", v, maxsplit=1)[0].strip())
     return bool(vals) and all("FAKE" in v for v in vals)
 
 

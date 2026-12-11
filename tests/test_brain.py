@@ -5242,6 +5242,10 @@ class VaultTests(ToolHome):
                  ("dup.json", json.dumps(gate)[:-1] + ', "OPENAI_API_KEY": "sk-real", "OPENAI_API_KEY": null}', False),
                  ("bom.json", "\ufeff" + '{"OPENAI_API_KEY": "sk-real", "auth_mode": "FAKE"}', False),
                  ("bom.env", "\ufeffKEY=FAKE-1\n", False),
+                 ("vg3.json", json.dumps({**gate, "tokens": {**gate["tokens"], "refresh_token":
+                                                         gate["tokens"]["refresh_token"] + ".extra"}}), False),
+                 ("long.json", json.dumps({**gate, "last_refresh": "x" * 65}), False),
+                 ("colon.yml", "FAKE_MODE: sk-realsecret\n", False), ("colon2.yml", "api_key: FAKE-1\n", True),
                  ("bigint.json", '{"auth_mode": "FAKE", "n": ' + "9" * 5000 + "}", False),
                  ("h.env", "KEY=sk-real # was FAKE\n", False),
                  ("b.json", json.dumps({"tokens": {"access_token": "real", "id_token": "b.fake"}}), False),
