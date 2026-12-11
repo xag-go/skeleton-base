@@ -4993,6 +4993,10 @@ class VaultTests(ToolHome):
             self.assertNotEqual(self.hb("vault", "expires", "data/app/x.token", bad, "--base", str(self.base)).returncode, 0, bad)
         self.assertNotEqual(self.hb("vault", "expires", "data/nope", "2027-03-01", "--base", str(self.base)).returncode, 0)
         self.assertIn("expires 2027-03-01", self.ok_env("vault", "list", "--base", str(self.base)).stdout)
+        for extra in (("--dry-run",), ("--undo",)):
+            self.assertNotEqual(self.hb("vault", "expires", "data/app/x.token", "2027-04-01", *extra, "--base", str(self.base)).returncode, 0)
+        self.assertNotEqual(self.hb("vault", "expires", "data/app/x.token", "2027-04-01", "--clear", "--base", str(self.base)).returncode, 0)
+        self.assertRegex(page(), r"\| 2027-03-01 \|")
         self.ok_env("vault", "expires", "data/app/x.token", "--clear", "--base", str(self.base))
         self.assertRegex(page(), r"data/app/x\.token`.*\| not recorded \|")
 
@@ -7140,13 +7144,14 @@ class Release174Tests(unittest.TestCase):
             d = bd / f"connect-2026010{i}-000000-1"
             d.mkdir(); (d / "f").write_text("x")
             os.utime(d, (now - age * 86400,) * 2)
+        keepme = bd / "connect-20260100-000000-1"             # a live connection still points at the oldest one
+        (self.base / ".kits.json").write_text(json.dumps({"previous": ".brain/backups/connect-20260100-000000-1/x"}))
         (bd / "weekly.json").write_text("{}")                  # other files there are never touched
         os.utime(bd / "weekly.json", (now - 200 * 86400,) * 2)
         gone = B.prune_backups(self.base, self.home, now=now)
-        self.assertEqual(sorted(pathlib.Path(g).name for g in gone),
-                         ["connect-20260100-000000-1", "connect-20260101-000000-1"])
+        self.assertEqual(sorted(pathlib.Path(g).name for g in gone), ["connect-20260101-000000-1"])
         self.assertEqual(sorted(x.name for x in bd.iterdir() if x.name not in ("prune.json", "prune.log")),
-                         ["connect-20260102-000000-1", "connect-20260103-000000-1",
+                         ["connect-20260100-000000-1", "connect-20260102-000000-1", "connect-20260103-000000-1",
                           "connect-20260104-000000-1", "weekly.json"])
 
     def test_sessions_page_lists_titles_newest_first_without_transcript_text(self):

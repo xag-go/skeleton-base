@@ -8379,6 +8379,7 @@ def backup_candidates(base, home, now, days):
     3 of them stay (1.8.22)."""
     out = []
     b = pathlib.Path(base)
+    used = set(re.findall(r"\.brain/backups/(connect-[\w.-]+)", read(b / ".kits.json") or ""))   # disconnect needs these
     for d, keep, only in ((b / "backups", 1, ""), (pathlib.Path(home) / BACKUPS_DIR, 1, ""),
                           (b / ".brain" / "backups", 3, "connect-")):
         if not d.is_dir():
@@ -8386,6 +8387,8 @@ def backup_candidates(base, home, now, days):
         items = sorted((x for x in d.iterdir() if x.name.startswith(only)), key=lambda x: x.lstat().st_mtime,
                        reverse=True)
         for e in items[keep:]:
+            if only and e.name in used:
+                continue
             if now - e.lstat().st_mtime > days * 86400:
                 out.append((e, d))
     return out
@@ -15799,7 +15802,8 @@ def main(argv):
         if cmd == "vault":
             if sub == "add" and len(rest) == 2:
                 log = vault_add(base, rest[1], undo, dry)
-            elif sub == "expires" and ("--clear" in flags and len(rest) == 2 or len(rest) == 3):
+            elif sub == "expires" and not dry and not undo and ("--clear" in flags and len(rest) == 2
+                                                                or "--clear" not in flags and len(rest) == 3):
                 log = vault_expires(base, rest[1], rest[2] if len(rest) == 3 else None, "--clear" in flags)
             elif sub == "root" and len(rest) in (1, 2):
                 log = vault_set_root(base, rest[1] if len(rest) == 2 else None)
