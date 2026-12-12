@@ -258,7 +258,7 @@ if sys.version_info < (3, 14):
     del _local_pathlib
 
 VERSION = "3"
-RELEASE = "1.8.25"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
+RELEASE = "1.8.26"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
 SRC = pathlib.Path(__file__).resolve().parent.parent          # the skeleton this script came with
 START = f"<!-- base-folder:start v{VERSION} -->"
 END = "<!-- base-folder:end -->"
@@ -3118,6 +3118,7 @@ def daily_pages(base):
         dashboard_main(base)
         guide_block(base)                                 # the guide and hot.md link only what exists now
         hot_block(base)
+        plans_register(base)                              # 1.8.26: the plans register follows the plan files
         if {g for g in GENERATED_PAGES if (base / g).exists()} - had:
             build_index(base, quiet=True)                 # a page made just now is linked from the index at once
     except OSError:
@@ -15801,6 +15802,14 @@ def plans_text(base):
 
 def plans_write(base):
     atomic_write(pathlib.Path(base) / PLANS_PAGE, plans_text(base))
+
+
+def plans_register(base):
+    """1.8.26: rewrite wiki/plans.md only when its text would change (no write, no mtime churn, no commit)."""
+    p = pathlib.Path(base) / PLANS_PAGE
+    text = plans_text(base)
+    if read(p) != text:
+        atomic_write(p, text)
 
 
 def fm_set(text, key, val):

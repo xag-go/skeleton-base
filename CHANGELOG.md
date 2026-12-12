@@ -2,6 +2,10 @@
 
 Changes to the skeleton structure and tools (not to anyone's content).
 
+## v1.8.26 - 2026-12-12
+- The plans register (`wiki/plans.md`) follows the plan files. The generated-pages run (`daily_pages`) rewrites it only when its text would change: a plan's NOW Left or status, or a new or closed plan. When nothing changed it writes nothing (no mtime change, no commit). Before, only `brain.py plans` by hand refreshed it, so `brain.py lint` reported the register stale after any plan edit. Watch does not wake on edits under `plans/` or `projects/*/PLAN.md`; its rescan (every 10 minutes) runs the pipeline, so a plan edit reaches the register within one rescan.
+- Tests: a plan's Left change reaches the register on the next daily run; a run with no change leaves the register's mtime alone.
+
 ## v1.8.25 - 2026-12-11
 - Robots never sweep a session's edit made during their run (Codex audit of 1.8.24). Each robot commits exactly the text it wrote, so a later session edit stays uncommitted for that session. Watch does not commit a page a session saved while it was filing; the page's bookkeeping waits too, and watch reads the page once more just before writing. `wiki/index.md` is committed as the HEAD text with only its generated list rebuilt, so a hand note outside the list stays the session's. The shared-index update holds `index.lock` from its read to its write. A failed inbox tidy run claims a page only when the page's citation of the batch is new.
 - Closing more timing gaps (Codex round 25). Tidy commits exactly the page text its checks read, never a second read. Watch leaves a page for the session when the page already differed from the last commit when filing first read it. Inbox tidy may add a second fact to a page that already cites the same memory; if that run fails, the page is put back only while it still holds what the tool left, otherwise the session's text stays and the log names the page. Watch's filing records wait while a page they name from an earlier run is still uncommitted. The index rebuild starts again when a hand note is saved while the list is built.

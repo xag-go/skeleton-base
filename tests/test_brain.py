@@ -12215,3 +12215,26 @@ class QuietPathsAreLocal(unittest.TestCase):
         self.assertEqual(copy.deepcopy(q), q)
         for p in (B.pathlib.Path.home(), B.pathlib.Path.cwd(), q.parent, q.with_name("y"), q.resolve()):
             self.assertIs(type(p), type(q))
+
+
+class PlansRegisterTests(HomeBase):
+    """1.8.26: daily_pages keeps wiki/plans.md current, and writes it only when its text would change."""
+
+    def register(self):
+        return (self.base / "wiki" / "plans.md").read_text()
+
+    def test_plan_edit_reaches_the_register_on_the_next_daily_run_and_no_change_no_write(self):
+        plan = self.base / "plans" / "alpha.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_text(plan_text("doing", left="one"))
+        B.daily_pages(self.base)
+        self.assertIn("- plans/alpha.md | doing", self.register())
+        self.assertIn("| left: 1 |", self.register())
+        plan.write_text(plan_text("doing", left=""))            # the NOW Left is cleared by hand
+        B.daily_pages(self.base)
+        self.assertIn("| left: 0 |", self.register())
+        self.assertNotIn("| left: 1 |", self.register())
+        reg = self.base / "wiki" / "plans.md"
+        os.utime(reg, (1000, 1000))                             # an old mtime: any rewrite would move it
+        B.daily_pages(self.base)
+        self.assertEqual(reg.stat().st_mtime, 1000)
