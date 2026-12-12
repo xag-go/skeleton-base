@@ -3118,7 +3118,10 @@ def daily_pages(base):
         dashboard_main(base)
         guide_block(base)                                 # the guide and hot.md link only what exists now
         hot_block(base)
-        plans_register(base)                              # 1.8.26: the plans register follows the plan files
+        try:                                              # 1.8.26: the plans register follows the plan files
+            plans_register(base)                          # (any error here must not stop the rest of the cycle)
+        except Exception as e:
+            print(f"plans register: {e}", file=sys.stderr)
         if {g for g in GENERATED_PAGES if (base / g).exists()} - had:
             build_index(base, quiet=True)                 # a page made just now is linked from the index at once
     except OSError:
@@ -9521,6 +9524,7 @@ def watch_once(base, commit=True, connect=True):
     head0 = gitz(base, "rev-parse", "-q", "--verify", "HEAD")[1].strip() if commit and (base / ".git").exists() \
         else None                                         # 1.8.25: HEAD before any snapshot; passed to the commit
     gen_before = generated_state(base)
+    PLANS_WRITTEN.clear()                                 # 1.8.26: the register text written in this run, if any
     dirty0 = git_changed(base) if commit and (base / ".git").exists() else set()   # sessions' work: not ours
     if connect and is_connected(base):
         try:
@@ -9600,16 +9604,21 @@ def watch_once(base, commit=True, connect=True):
         for g in GENERATED_PAGES:
             if g not in gen_before:
                 continue                            # unreadable at the start: left out of this run
-            try:
-                b = (base / g).read_bytes()
-            except OSError:
+            if g == PLANS_PAGE:                     # 1.8.26: the register is committed as the generator wrote it
+                if "text" not in PLANS_WRITTEN:
+                    continue                        # not written in this run: a session's save, not ours
+                b = PLANS_WRITTEN["text"].encode("utf-8")
+            else:
                 try:
-                    os.lstat(base / g)
-                    continue                        # there but unreadable now (not a deletion): skip it this run
-                except FileNotFoundError:
-                    b = None                        # confirmed absent (a dangling link too): a deletion
+                    b = (base / g).read_bytes()
                 except OSError:
-                    continue                        # git cannot be told anything sure: skip it this run
+                    try:
+                        os.lstat(base / g)
+                        continue                    # there but unreadable now (not a deletion): skip it this run
+                    except FileNotFoundError:
+                        b = None                    # confirmed absent (a dangling link too): a deletion
+                    except OSError:
+                        continue                    # git cannot be told anything sure: skip it this run
             if (sha(b) if b is not None else "") != gen_before.get(g):
                 gen_text[g] = None if b is None else b.decode("utf-8", "surrogateescape")   # None: a deletion
         gen_changed = [g for g in GENERATED_PAGES if g in gen_text]
@@ -15752,7 +15761,7 @@ def plan_mtime(path):
 
 def plan_info(base, path, kind):
     base, path = pathlib.Path(base), pathlib.Path(path)
-    t = read(path) or ""
+    t = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""   # 1.8.26: a bad byte is no crash
     fm = frontmatter(t) or {}
     now = plan_now(t)
     st = fm.get("status", "").strip().lower()
@@ -15804,12 +15813,47 @@ def plans_write(base):
     atomic_write(pathlib.Path(base) / PLANS_PAGE, plans_text(base))
 
 
+PLANS_WRITTEN = {}                  # 1.8.26: the register text written by this process's run (watch commits exactly it)
+PLANS_STAMP = ".brain/plans-register.json"   # 1.8.26: what the register was last built from (gitignored)
+
+
+def plans_stamp(base, files):
+    """[newest mtime (ns), count] over the plan files, the folders that hold them and plans/, plans/done/: a plan
+    edit, add, delete or move changes it. Cheap: stat only, no file is read."""
+    base = pathlib.Path(base)
+    newest, dirs = 0, {base / "plans", base / "plans" / "done"} | {p.parent for p, _ in files}
+    for p in [f for f, _ in files] + sorted(dirs):
+        try:
+            newest = max(newest, os.stat(p).st_mtime_ns)
+        except OSError:
+            pass
+    return [newest, len(files)]
+
+
 def plans_register(base):
-    """1.8.26: rewrite wiki/plans.md only when its text would change (no write, no mtime churn, no commit)."""
-    p = pathlib.Path(base) / PLANS_PAGE
+    """1.8.26: keep wiki/plans.md current. Parses the plans only when a plan file, plan folder or the count changed
+    since the last build; writes only when the text changes (the `updated:` date line aside), so no mtime churn and
+    no commit for nothing. Nothing is written when there are no plans and no register yet."""
+    base = pathlib.Path(base)
+    p = base / PLANS_PAGE
+    files = plan_files(base)
+    old = read(p)
+    if old is None and not files:
+        return
+    stamp = plans_stamp(base, files)                  # taken before the parse: a later edit shows up next time
+    try:
+        last = json.loads(read(base / PLANS_STAMP) or "null")
+    except ValueError:
+        last = None
+    if old is not None and last == stamp:
+        return
     text = plans_text(base)
-    if read(p) != text:
+    if old is None or re.sub(r"^updated: .*\n", "", old, count=1, flags=re.M) \
+            != re.sub(r"^updated: .*\n", "", text, count=1, flags=re.M):
         atomic_write(p, text)
+        PLANS_WRITTEN["text"] = text
+    if last != stamp:
+        write(base / PLANS_STAMP, json.dumps(stamp) + "\n")
 
 
 def fm_set(text, key, val):

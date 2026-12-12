@@ -12238,3 +12238,71 @@ class PlansRegisterTests(HomeBase):
         os.utime(reg, (1000, 1000))                             # an old mtime: any rewrite would move it
         B.daily_pages(self.base)
         self.assertEqual(reg.stat().st_mtime, 1000)
+
+    # ---- 1.8.26: Codex review of dafe973 (red first)
+    def test_a_non_utf8_plan_does_not_abort_the_daily_run(self):
+        """Codex #1: a plan that is not UTF-8 must not raise out of daily_pages (it runs in every watch cycle)."""
+        plan = self.base / "plans" / "bad.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_bytes(b"# bad \xff\xfe\n\n## NOW\n- Left: x\n")
+        B.daily_pages(self.base)
+        self.assertIn("plans/bad.md", self.register())
+
+    def test_a_failing_register_does_not_stop_the_daily_run(self):
+        """Codex #1: any error in the register step is caught; the rest of the cycle still runs."""
+        plan = self.base / "plans" / "alpha.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_text(plan_text("doing", left="one"))
+        with mock.patch.object(B, "plans_text", side_effect=RuntimeError("boom")):
+            B.daily_pages(self.base)
+        self.assertTrue((self.base / "wiki" / "products.md").is_file())
+
+    def test_a_date_only_change_does_not_rewrite_the_register(self):
+        """Codex #3: the updated date alone (midnight) is no change: no write, mtime kept."""
+        plan = self.base / "plans" / "alpha.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_text(plan_text("doing", left="one"))
+        B.daily_pages(self.base)
+        reg = self.base / "wiki" / "plans.md"
+        os.utime(reg, (1000, 1000))
+        with mock.patch.object(B, "today", return_value="2999-01-01"):
+            B.daily_pages(self.base)
+        self.assertEqual(reg.stat().st_mtime, 1000)
+
+    def test_a_base_with_no_plans_gets_no_register(self):
+        """Codex #3: no plans and no register yet: write nothing."""
+        for d in ("plans", "projects"):
+            p = self.base / d
+            if p.is_dir():
+                for f in p.rglob("*.md"):
+                    f.unlink()
+        B.daily_pages(self.base)
+        self.assertFalse((self.base / "wiki" / "plans.md").exists())
+
+    def test_unchanged_plans_are_not_parsed_again(self):
+        """Codex #4: a cycle with no plan change does not rebuild the register text."""
+        plan = self.base / "plans" / "alpha.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_text(plan_text("doing", left="one"))
+        B.daily_pages(self.base)
+        with mock.patch.object(B, "plans_text", wraps=B.plans_text) as spy:
+            B.daily_pages(self.base)
+        self.assertEqual(spy.call_count, 0)
+
+    def test_watch_commits_the_register_text_the_generator_wrote(self):
+        """Codex #2: a session save right after the generator's write is not committed as generated."""
+        subprocess.run(["git", "init", "-q"], cwd=self.base)
+        plan = self.base / "plans" / "alpha.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_text(plan_text("doing", left="one"))
+        git(self.base, "add", "-A")
+        git(self.base, "commit", "-qm", "start")
+        real_write = B.atomic_write
+
+        def racing(p, text):
+            real_write(p, text)
+            if pathlib.Path(p) == self.base / "wiki" / "plans.md":
+                real_write(p, text + "SESSION SAVE\n")
+        with mock.patch.object(B, "atomic_write", racing):
+            B.watch_once(self.base, connect=False)
+        self.assertNotIn("SESSION SAVE", git(self.base, "show", "HEAD:wiki/plans.md"))
