@@ -12414,3 +12414,40 @@ class PlansRegisterTests(HomeBase):
         os.utime(plan, ns=(st.st_atime_ns, st.st_mtime_ns))      # mtime put back
         B.daily_pages(self.base)
         self.assertNotIn("plans/alpha.md | todo", self.register())
+
+    # ---- 1.8.26: Codex round 4 on 695fb0a (red first)
+    def test_an_unreadable_state_file_does_not_abort_the_watch_cycle(self):
+        """Codex r4 #2: a state file that cannot be read or written costs the cache, never the watch cycle."""
+        plan = self.base / "plans" / "alpha.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_text(plan_text("doing", left="one"))
+        B.daily_pages(self.base)
+        state = self.base / B.PLANS_STAMP
+        os.chmod(state, 0)
+        try:
+            B.watch_once(self.base, connect=False)              # must not raise
+            plan.write_text(plan_text("doing", left="one; two"))
+            B.daily_pages(self.base)                            # must not raise
+        finally:
+            os.chmod(state, 0o644)
+        self.assertIn("| left: 2 |", self.register())
+
+    def test_a_hand_save_is_overwritten_by_a_plan_change_and_never_committed_as_generated(self):
+        """Codex r4 #1 (documented): wiki/plans.md is a generated page, as products/server/dashboard are: a plan
+        change regenerates it, a hand save in it is lost, and no commit ever holds the hand text."""
+        subprocess.run(["git", "init", "-q"], cwd=self.base)
+        plan = self.base / "plans" / "alpha.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_text(plan_text("doing", left="one"))
+        git(self.base, "add", "-A")
+        git(self.base, "commit", "-qm", "start")
+        B.daily_pages(self.base)
+        reg = self.base / "wiki" / "plans.md"
+        reg.write_text(reg.read_text() + "HAND SAVE\n")          # a hand edit of the generated page
+        plan.write_text(plan_text("doing", left="one; two"))     # a plan change
+        B.watch_once(self.base, connect=False)
+        self.assertNotIn("HAND SAVE", reg.read_text())
+        self.assertIn("| left: 2 |", reg.read_text())
+        head = subprocess.run(["git", "-C", str(self.base), "show", "HEAD:wiki/plans.md"],
+                              capture_output=True, text=True).stdout
+        self.assertNotIn("HAND SAVE", head)

@@ -15857,30 +15857,38 @@ def plans_state(base):
     that no commit has saved yet (kept in PLANS_STAMP, gitignored)."""
     try:
         s = json.loads(read(pathlib.Path(base) / PLANS_STAMP) or "{}")
-    except ValueError:
+    except Exception as e:                  # 1.8.26 r4: an unreadable state costs the cache, never the watch cycle
+        print(f"plans register: state not read ({e})", file=sys.stderr)
         s = {}
     return s if isinstance(s, dict) else {}
 
 
 def plans_state_write(base, state):
-    write(pathlib.Path(base) / PLANS_STAMP, json.dumps(state, sort_keys=True) + "\n")
+    try:
+        write(pathlib.Path(base) / PLANS_STAMP, json.dumps(state, sort_keys=True) + "\n")
+    except Exception as e:                  # 1.8.26 r4: the cache is lost, the cycle goes on
+        print(f"plans register: state not written ({e})", file=sys.stderr)
 
 
 def plans_pending(base):
     """Codex r2 #3: the sha of a register written by an earlier run whose commit is still missing, while wiki/plans.md
     still holds exactly that text; None otherwise (and the mark is dropped: then it is someone else's save)."""
-    st = plans_state(base)
-    want = st.get("pending")
-    if not want:
-        return None
     try:
-        cur = (pathlib.Path(base) / PLANS_PAGE).read_bytes()
-    except OSError:
-        cur = None
-    if cur is not None and sha(cur) == want:
-        return want
-    plans_state_drop(base, st)
-    return None
+        st = plans_state(base)
+        want = st.get("pending")
+        if not want:
+            return None
+        try:
+            cur = (pathlib.Path(base) / PLANS_PAGE).read_bytes()
+        except OSError:
+            cur = None
+        if cur is not None and sha(cur) == want:
+            return want
+        plans_state_drop(base, st)
+        return None
+    except Exception as e:                  # 1.8.26 r4: no pending mark when it cannot be read: the cycle goes on
+        print(f"plans register: pending mark not read ({e})", file=sys.stderr)
+        return None
 
 
 def plans_state_drop(base, st):
@@ -15889,13 +15897,16 @@ def plans_state_drop(base, st):
 
 def plans_committed(base):
     """Drops the pending mark once HEAD holds exactly the pending text."""
-    st = plans_state(base)
-    want = st.get("pending")
-    if not want:
-        return
-    rc, out = gitz(base, "show", f"HEAD:{PLANS_PAGE}")
-    if rc == 0 and sha(out) == want:
-        plans_state_drop(base, st)
+    try:
+        st = plans_state(base)
+        want = st.get("pending")
+        if not want:
+            return
+        rc, out = gitz(base, "show", f"HEAD:{PLANS_PAGE}")
+        if rc == 0 and sha(out) == want:
+            plans_state_drop(base, st)
+    except Exception as e:                  # 1.8.26 r4: the mark stays for a later run; the cycle goes on
+        print(f"plans register: pending mark not cleared ({e})", file=sys.stderr)
 
 
 def plans_register(base):
