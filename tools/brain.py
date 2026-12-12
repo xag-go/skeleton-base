@@ -15854,12 +15854,15 @@ def plans_fingerprint(base, files):
 
 def plans_state(base):
     """{stamp, pending}: what the register was last built from, and the sha of a register text the generator wrote
-    that no commit has saved yet (kept in PLANS_STAMP, gitignored)."""
+    that no commit has saved yet (kept in PLANS_STAMP, gitignored). {} when there is no state yet; None when the state
+    file exists but cannot be read now (then nothing is decided from it and nothing is written over it this run)."""
     try:
         s = json.loads(read(pathlib.Path(base) / PLANS_STAMP) or "{}")
+    except ValueError:
+        return {}                           # corrupt: rebuilt and written again
     except Exception as e:                  # 1.8.26 r4: an unreadable state costs the cache, never the watch cycle
         print(f"plans register: state not read ({e})", file=sys.stderr)
-        s = {}
+        return None
     return s if isinstance(s, dict) else {}
 
 
@@ -15872,17 +15875,21 @@ def plans_state_write(base, state):
 
 def plans_pending(base):
     """Codex r2 #3: the sha of a register written by an earlier run whose commit is still missing, while wiki/plans.md
-    still holds exactly that text; None otherwise (and the mark is dropped: then it is someone else's save)."""
+    still holds exactly that text. The mark is dropped only when wiki/plans.md was read and differs (someone else's
+    save); on any read error it is kept for a later run."""
     try:
         st = plans_state(base)
+        if not st:                          # None (unreadable now) or {} (no state): no pending mark
+            return None
         want = st.get("pending")
         if not want:
             return None
         try:
             cur = (pathlib.Path(base) / PLANS_PAGE).read_bytes()
-        except OSError:
-            cur = None
-        if cur is not None and sha(cur) == want:
+        except OSError as e:
+            print(f"plans register: page not read for the pending check ({e})", file=sys.stderr)
+            return None
+        if sha(cur) == want:
             return want
         plans_state_drop(base, st)
         return None
@@ -15899,11 +15906,10 @@ def plans_committed(base):
     """Drops the pending mark once HEAD holds exactly the pending text."""
     try:
         st = plans_state(base)
-        want = st.get("pending")
-        if not want:
+        if not st or not st.get("pending"):
             return
         rc, out = gitz(base, "show", f"HEAD:{PLANS_PAGE}")
-        if rc == 0 and sha(out) == want:
+        if rc == 0 and sha(out) == st["pending"]:
             plans_state_drop(base, st)
     except Exception as e:                  # 1.8.26 r4: the mark stays for a later run; the cycle goes on
         print(f"plans register: pending mark not cleared ({e})", file=sys.stderr)
@@ -15912,7 +15918,8 @@ def plans_committed(base):
 def plans_register(base):
     """1.8.26: keep wiki/plans.md current. Parses the plans only when the fingerprint changed (a plan file, a plan
     folder, or the UTC day); writes only when the text changes (the `updated:` date line aside), so no mtime churn and
-    no commit for nothing. Nothing is written when there are no plans and no register yet."""
+    no commit for nothing. Nothing is written when there are no plans and no register yet. An unreadable state file
+    is not written over (Codex r5)."""
     base = pathlib.Path(base)
     p = base / PLANS_PAGE
     files = plan_files(base)
@@ -15920,17 +15927,19 @@ def plans_register(base):
     if old is None and not files:
         return
     fp = plans_fingerprint(base, files)               # taken before the parse: a later edit shows up next time
-    st = plans_state(base)
-    if old is not None and st.get("stamp") == fp:
+    st = plans_state(base)                            # None when unreadable now
+    known = st or {}
+    if old is not None and known.get("stamp") == fp:
         return
     text = plans_text(base)
-    pending = st.get("pending")
+    pending = known.get("pending")
     if old is None or re.sub(r"^updated: .*\n", "", old, count=1, flags=re.M) \
             != re.sub(r"^updated: .*\n", "", text, count=1, flags=re.M):
         atomic_write(p, text)
         PLANS_WRITTEN["text"] = text
         pending = sha(text)
-    plans_state_write(base, {"stamp": fp, "pending": pending})
+    if st is not None:
+        plans_state_write(base, {"stamp": fp, "pending": pending})
 
 
 def fm_set(text, key, val):

@@ -12451,3 +12451,37 @@ class PlansRegisterTests(HomeBase):
         head = subprocess.run(["git", "-C", str(self.base), "show", "HEAD:wiki/plans.md"],
                               capture_output=True, text=True).stdout
         self.assertNotIn("HAND SAVE", head)
+
+    # ---- 1.8.26: Codex round 5 on 0468130 (red first)
+    def test_an_unreadable_register_keeps_the_pending_mark(self):
+        """Codex r5 #1: a page that cannot be read for one cycle keeps the pending mark for a later commit."""
+        subprocess.run(["git", "init", "-q"], cwd=self.base)
+        plan = self.base / "plans" / "alpha.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_text(plan_text("doing", left="one"))
+        B.daily_pages(self.base)                                 # pending set, page written
+        state = json.loads((self.base / B.PLANS_STAMP).read_text())
+        self.assertIsNotNone(state.get("pending"))
+        reg = self.base / "wiki" / "plans.md"
+        os.chmod(reg, 0)
+        try:
+            B.plans_pending(self.base)
+        finally:
+            os.chmod(reg, 0o644)
+        self.assertEqual(json.loads((self.base / B.PLANS_STAMP).read_text()).get("pending"), state["pending"])
+
+    def test_an_unreadable_state_file_is_not_written_over(self):
+        """Codex r5 #2: a state file that cannot be read this run is not overwritten (pending would be lost)."""
+        plan = self.base / "plans" / "alpha.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_text(plan_text("doing", left="one"))
+        B.daily_pages(self.base)
+        state = self.base / B.PLANS_STAMP
+        before = state.read_text()
+        os.chmod(state, 0o200)                                   # writable, not readable
+        try:
+            plan.write_text(plan_text("doing", left="one; two"))
+            B.daily_pages(self.base)
+        finally:
+            os.chmod(state, 0o644)
+        self.assertEqual(state.read_text(), before)
