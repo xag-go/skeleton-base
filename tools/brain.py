@@ -9611,10 +9611,12 @@ def watch_once(base, commit=True, connect=True):
                 if "text" in PLANS_WRITTEN:
                     b = PLANS_WRITTEN["text"].encode("utf-8")
                 elif pend:                          # written by an earlier run, its commit still missing
-                    try:
-                        gen_text[g] = (base / g).read_bytes().decode("utf-8", "surrogateescape")
+                    try:                            # the bytes are checked against the pending sha at the moment
+                        cur = (base / g).read_bytes()   # they are taken for the commit: a later save is not ours
                     except OSError:
-                        pass
+                        cur = None
+                    if cur is not None and sha(cur) == pend:
+                        gen_text[g] = cur.decode("utf-8", "surrogateescape")
                     continue
                 else:
                     continue                        # not written by the generator: a session's save, not ours
@@ -15843,7 +15845,8 @@ def plans_fingerprint(base, files):
     for p in [f for f, _ in files] + sorted(dirs, key=str):
         try:
             st = os.stat(p)
-            entries.append([rel(p, base), st.st_mtime_ns, st.st_size if p.is_file() else 0])
+            entries.append([rel(p, base), st.st_mtime_ns, st.st_size if p.is_file() else 0,
+                            st.st_ctime_ns, st.st_ino])     # ctime and inode: a restored mtime cannot hide an edit
         except (OSError, ValueError):
             entries.append([str(p), None, None])
     return sha(json.dumps([plans_day(), sorted(entries, key=repr)]))

@@ -12377,3 +12377,40 @@ class PlansRegisterTests(HomeBase):
             subprocess.run(["git", "-C", str(self.base), "cat-file", "-e", "HEAD:wiki/plans.md"]).returncode == 0)
             else "")
         self.assertIn("SESSION SAVE", reg.read_text())
+
+    # ---- 1.8.26: Codex round 3 on ab57288 (red first)
+    def test_a_save_between_the_pending_check_and_the_commit_is_not_committed(self):
+        """Codex r3 #1: the pending text is verified at the moment it is read for the commit, never before."""
+        subprocess.run(["git", "init", "-q"], cwd=self.base)
+        plan = self.base / "plans" / "alpha.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_text(plan_text("doing", left="one"))
+        git(self.base, "add", "-A")
+        git(self.base, "commit", "-qm", "start")
+        B.daily_pages(self.base)                                 # written, pending, not committed
+        real = B.plans_pending
+
+        def then_a_session_saves(base):
+            got = real(base)
+            reg = pathlib.Path(base) / "wiki" / "plans.md"
+            if got:
+                reg.write_text(reg.read_text() + "SESSION SAVE\n")
+            return got
+        with mock.patch.object(B, "plans_pending", side_effect=then_a_session_saves):
+            B.watch_once(self.base, connect=False)
+        head = subprocess.run(["git", "-C", str(self.base), "show", "HEAD:wiki/plans.md"],
+                              capture_output=True, text=True).stdout
+        self.assertNotIn("SESSION SAVE", head)
+
+    def test_a_same_size_edit_with_its_mtime_restored_is_seen(self):
+        """Codex r3 #2: ctime and inode are in the fingerprint, so restoring the mtime does not hide an edit."""
+        plan = self.base / "plans" / "alpha.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_text(plan_text("todo", left="one"))
+        B.daily_pages(self.base)
+        self.assertIn("plans/alpha.md | todo", self.register())
+        st = plan.stat()
+        plan.write_text(plan_text("done", left="one"))           # same size
+        os.utime(plan, ns=(st.st_atime_ns, st.st_mtime_ns))      # mtime put back
+        B.daily_pages(self.base)
+        self.assertNotIn("plans/alpha.md | todo", self.register())
