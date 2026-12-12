@@ -12306,3 +12306,74 @@ class PlansRegisterTests(HomeBase):
         with mock.patch.object(B, "atomic_write", racing):
             B.watch_once(self.base, connect=False)
         self.assertNotIn("SESSION SAVE", git(self.base, "show", "HEAD:wiki/plans.md"))
+
+    # ---- 1.8.26: Codex round 2 on 14251c8 (red first)
+    def test_a_renamed_project_folder_with_its_plan_is_seen(self):
+        """Codex r2 #1: a project folder renamed (its PLAN.md keeps mtime and count) must rebuild the register."""
+        pj = self.base / "projects" / "app"
+        pj.mkdir(parents=True, exist_ok=True)
+        (pj / "PLAN.md").write_text(plan_text("doing", left="one", project="app"))
+        B.daily_pages(self.base)
+        self.assertIn("projects/app/PLAN.md", self.register())
+        os.rename(pj, self.base / "projects" / "app2")
+        B.daily_pages(self.base)
+        self.assertIn("projects/app2/PLAN.md", self.register())
+        self.assertNotIn("projects/app/PLAN.md", self.register())
+
+    def test_a_future_dated_plan_does_not_hide_an_edit_to_another(self):
+        """Codex r2 #1: a plan with a future mtime must not mask a later edit of another plan."""
+        a = self.base / "plans" / "alpha.md"
+        b = self.base / "plans" / "beta.md"
+        a.parent.mkdir(parents=True, exist_ok=True)
+        a.write_text(plan_text("doing", left="one"))
+        b.write_text(plan_text("doing", left="x"))
+        os.utime(a, (4102444800, 4102444800))                   # year 2100
+        B.daily_pages(self.base)
+        b.write_text(plan_text("doing", left="x; y; z"))
+        B.daily_pages(self.base)
+        self.assertIn("| left: 3 |", self.register())
+
+    def test_a_new_utc_day_reparses_the_plans_once(self):
+        """Codex r2 #2: inferred statuses age with the day, so the cache re-parses once per UTC day."""
+        plan = self.base / "plans" / "alpha.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_text(plan_text("doing", left="one"))
+        B.daily_pages(self.base)
+        reg = self.base / "wiki" / "plans.md"
+        os.utime(reg, (1000, 1000))
+        with mock.patch.object(B, "plans_text", wraps=B.plans_text) as spy, \
+                mock.patch.object(B, "plans_day", return_value="2999-01-01"):
+            B.daily_pages(self.base)
+        self.assertEqual(spy.call_count, 1)
+        self.assertEqual(reg.stat().st_mtime, 1000)              # same text but the date: no write
+
+    def test_a_register_whose_commit_failed_is_committed_by_a_later_watch(self):
+        """Codex r2 #3: the register written by a run whose commit failed is committed by the next watch run."""
+        subprocess.run(["git", "init", "-q"], cwd=self.base)
+        plan = self.base / "plans" / "alpha.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_text(plan_text("doing", left="one"))
+        git(self.base, "add", "-A")
+        git(self.base, "commit", "-qm", "start")
+        B.daily_pages(self.base)                                 # written, and no commit happens here
+        B.watch_once(self.base, connect=False)
+        self.assertIn("plans/alpha.md", git(self.base, "show", "HEAD:wiki/plans.md"))
+        state = json.loads((self.base / B.PLANS_STAMP).read_text())
+        self.assertIsNone(state.get("pending"))
+
+    def test_a_session_save_over_a_pending_register_is_never_committed(self):
+        """Codex r2 #3 guard: the pending register changed by someone else is not committed as generated."""
+        subprocess.run(["git", "init", "-q"], cwd=self.base)
+        plan = self.base / "plans" / "alpha.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_text(plan_text("doing", left="one"))
+        git(self.base, "add", "-A")
+        git(self.base, "commit", "-qm", "start")
+        B.daily_pages(self.base)
+        reg = self.base / "wiki" / "plans.md"
+        reg.write_text(reg.read_text() + "SESSION SAVE\n")
+        B.watch_once(self.base, connect=False)
+        self.assertNotIn("SESSION SAVE", git(self.base, "show", "HEAD:wiki/plans.md") if (
+            subprocess.run(["git", "-C", str(self.base), "cat-file", "-e", "HEAD:wiki/plans.md"]).returncode == 0)
+            else "")
+        self.assertIn("SESSION SAVE", reg.read_text())

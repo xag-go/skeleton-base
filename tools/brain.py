@@ -9526,6 +9526,9 @@ def watch_once(base, commit=True, connect=True):
     gen_before = generated_state(base)
     PLANS_WRITTEN.clear()                                 # 1.8.26: the register text written in this run, if any
     dirty0 = git_changed(base) if commit and (base / ".git").exists() else set()   # sessions' work: not ours
+    pend = plans_pending(base)                            # 1.8.26 r2: a register an earlier run wrote, not committed yet
+    if pend and dirty0 is not None:
+        dirty0 = set(dirty0) - {PLANS_PAGE}               # it is ours (the generator's text): it may be committed now
     if connect and is_connected(base):
         try:
             lg = autoconnect(base)
@@ -9605,9 +9608,16 @@ def watch_once(base, commit=True, connect=True):
             if g not in gen_before:
                 continue                            # unreadable at the start: left out of this run
             if g == PLANS_PAGE:                     # 1.8.26: the register is committed as the generator wrote it
-                if "text" not in PLANS_WRITTEN:
-                    continue                        # not written in this run: a session's save, not ours
-                b = PLANS_WRITTEN["text"].encode("utf-8")
+                if "text" in PLANS_WRITTEN:
+                    b = PLANS_WRITTEN["text"].encode("utf-8")
+                elif pend:                          # written by an earlier run, its commit still missing
+                    try:
+                        gen_text[g] = (base / g).read_bytes().decode("utf-8", "surrogateescape")
+                    except OSError:
+                        pass
+                    continue
+                else:
+                    continue                        # not written by the generator: a session's save, not ours
             else:
                 try:
                     b = (base / g).read_bytes()
@@ -9640,6 +9650,8 @@ def watch_once(base, commit=True, connect=True):
     finally:
         if wl is not None:
             wl.close()
+    if commit and (pend or "text" in PLANS_WRITTEN):
+        plans_committed(base)                           # 1.8.26 r2: the pending mark goes once HEAD holds that text
     if touched:
         try:
             if tidy_kick(base):
@@ -15817,22 +15829,75 @@ PLANS_WRITTEN = {}                  # 1.8.26: the register text written by this 
 PLANS_STAMP = ".brain/plans-register.json"   # 1.8.26: what the register was last built from (gitignored)
 
 
-def plans_stamp(base, files):
-    """[newest mtime (ns), count] over the plan files, the folders that hold them and plans/, plans/done/: a plan
-    edit, add, delete or move changes it. Cheap: stat only, no file is read."""
+def plans_day():
+    """The UTC day: inferred statuses age with it, so the register is rebuilt at most once a day without changes."""
+    return dt.datetime.now(dt.timezone.utc).date().isoformat()
+
+
+def plans_fingerprint(base, files):
+    """A hash of the day, the plan files and the folders that hold them: each entry is (relative path, mtime ns,
+    size). A rename, add, delete, edit or future-dated mtime changes it. Cheap: stat only, no file is read."""
     base = pathlib.Path(base)
-    newest, dirs = 0, {base / "plans", base / "plans" / "done"} | {p.parent for p, _ in files}
-    for p in [f for f, _ in files] + sorted(dirs):
+    entries = []
+    dirs = {base / "plans", base / "plans" / "done"} | {p.parent for p, _ in files}
+    for p in [f for f, _ in files] + sorted(dirs, key=str):
         try:
-            newest = max(newest, os.stat(p).st_mtime_ns)
-        except OSError:
-            pass
-    return [newest, len(files)]
+            st = os.stat(p)
+            entries.append([rel(p, base), st.st_mtime_ns, st.st_size if p.is_file() else 0])
+        except (OSError, ValueError):
+            entries.append([str(p), None, None])
+    return sha(json.dumps([plans_day(), sorted(entries, key=repr)]))
+
+
+def plans_state(base):
+    """{stamp, pending}: what the register was last built from, and the sha of a register text the generator wrote
+    that no commit has saved yet (kept in PLANS_STAMP, gitignored)."""
+    try:
+        s = json.loads(read(pathlib.Path(base) / PLANS_STAMP) or "{}")
+    except ValueError:
+        s = {}
+    return s if isinstance(s, dict) else {}
+
+
+def plans_state_write(base, state):
+    write(pathlib.Path(base) / PLANS_STAMP, json.dumps(state, sort_keys=True) + "\n")
+
+
+def plans_pending(base):
+    """Codex r2 #3: the sha of a register written by an earlier run whose commit is still missing, while wiki/plans.md
+    still holds exactly that text; None otherwise (and the mark is dropped: then it is someone else's save)."""
+    st = plans_state(base)
+    want = st.get("pending")
+    if not want:
+        return None
+    try:
+        cur = (pathlib.Path(base) / PLANS_PAGE).read_bytes()
+    except OSError:
+        cur = None
+    if cur is not None and sha(cur) == want:
+        return want
+    plans_state_drop(base, st)
+    return None
+
+
+def plans_state_drop(base, st):
+    plans_state_write(base, {**st, "pending": None})
+
+
+def plans_committed(base):
+    """Drops the pending mark once HEAD holds exactly the pending text."""
+    st = plans_state(base)
+    want = st.get("pending")
+    if not want:
+        return
+    rc, out = gitz(base, "show", f"HEAD:{PLANS_PAGE}")
+    if rc == 0 and sha(out) == want:
+        plans_state_drop(base, st)
 
 
 def plans_register(base):
-    """1.8.26: keep wiki/plans.md current. Parses the plans only when a plan file, plan folder or the count changed
-    since the last build; writes only when the text changes (the `updated:` date line aside), so no mtime churn and
+    """1.8.26: keep wiki/plans.md current. Parses the plans only when the fingerprint changed (a plan file, a plan
+    folder, or the UTC day); writes only when the text changes (the `updated:` date line aside), so no mtime churn and
     no commit for nothing. Nothing is written when there are no plans and no register yet."""
     base = pathlib.Path(base)
     p = base / PLANS_PAGE
@@ -15840,20 +15905,18 @@ def plans_register(base):
     old = read(p)
     if old is None and not files:
         return
-    stamp = plans_stamp(base, files)                  # taken before the parse: a later edit shows up next time
-    try:
-        last = json.loads(read(base / PLANS_STAMP) or "null")
-    except ValueError:
-        last = None
-    if old is not None and last == stamp:
+    fp = plans_fingerprint(base, files)               # taken before the parse: a later edit shows up next time
+    st = plans_state(base)
+    if old is not None and st.get("stamp") == fp:
         return
     text = plans_text(base)
+    pending = st.get("pending")
     if old is None or re.sub(r"^updated: .*\n", "", old, count=1, flags=re.M) \
             != re.sub(r"^updated: .*\n", "", text, count=1, flags=re.M):
         atomic_write(p, text)
         PLANS_WRITTEN["text"] = text
-    if last != stamp:
-        write(base / PLANS_STAMP, json.dumps(stamp) + "\n")
+        pending = sha(text)
+    plans_state_write(base, {"stamp": fp, "pending": pending})
 
 
 def fm_set(text, key, val):
