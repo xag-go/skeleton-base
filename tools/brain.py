@@ -15928,7 +15928,9 @@ def plans_register(base):
         return
     fp = plans_fingerprint(base, files)               # taken before the parse: a later edit shows up next time
     st = plans_state(base)                            # None when unreadable now
-    known = st or {}
+    if st is None:                                    # Codex r6: no regeneration without the state (its pending mark
+        return                                        # could not be saved); the next healthy run does it
+    known = st
     if old is not None and known.get("stamp") == fp:
         return
     text = plans_text(base)

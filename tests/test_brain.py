@@ -12430,6 +12430,7 @@ class PlansRegisterTests(HomeBase):
             B.daily_pages(self.base)                            # must not raise
         finally:
             os.chmod(state, 0o644)
+        B.daily_pages(self.base)                                # the next healthy run regenerates (Codex r6)
         self.assertIn("| left: 2 |", self.register())
 
     def test_a_hand_save_is_overwritten_by_a_plan_change_and_never_committed_as_generated(self):
@@ -12485,3 +12486,28 @@ class PlansRegisterTests(HomeBase):
         finally:
             os.chmod(state, 0o644)
         self.assertEqual(state.read_text(), before)
+
+    # ---- 1.8.26: Codex round 6 on dd5ff85 (red first)
+    def test_an_unreadable_state_cycle_does_not_regenerate_and_the_next_healthy_cycles_commit(self):
+        """Codex r6: pending register, a plan edit, one cycle with unreadable state, then two healthy cycles: HEAD
+        ends with the new register and the pending mark is cleared."""
+        subprocess.run(["git", "init", "-q"], cwd=self.base)
+        plan = self.base / "plans" / "alpha.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_text(plan_text("doing", left="one"))
+        git(self.base, "add", "-A")
+        git(self.base, "commit", "-qm", "start")
+        B.daily_pages(self.base)                                 # pending register, not committed
+        plan.write_text(plan_text("doing", left="one; two; three"))
+        state = self.base / B.PLANS_STAMP
+        os.chmod(state, 0)
+        try:
+            B.watch_once(self.base, connect=False)               # unreadable state for one cycle
+        finally:
+            os.chmod(state, 0o644)
+        B.watch_once(self.base, connect=False)
+        B.watch_once(self.base, connect=False)
+        head = subprocess.run(["git", "-C", str(self.base), "show", "HEAD:wiki/plans.md"],
+                              capture_output=True, text=True).stdout
+        self.assertIn("| left: 3 |", head)
+        self.assertIsNone(json.loads(state.read_text()).get("pending"))
