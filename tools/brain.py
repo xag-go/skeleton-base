@@ -15867,10 +15867,13 @@ def plans_state(base):
 
 
 def plans_state_write(base, state):
+    """True when the state was saved. A failure is one stderr line; the cycle goes on (1.8.26 r4)."""
     try:
         write(pathlib.Path(base) / PLANS_STAMP, json.dumps(state, sort_keys=True) + "\n")
-    except Exception as e:                  # 1.8.26 r4: the cache is lost, the cycle goes on
+        return True
+    except Exception as e:
         print(f"plans register: state not written ({e})", file=sys.stderr)
+        return False
 
 
 def plans_pending(base):
@@ -15937,9 +15940,17 @@ def plans_register(base):
     pending = known.get("pending")
     if old is None or re.sub(r"^updated: .*\n", "", old, count=1, flags=re.M) \
             != re.sub(r"^updated: .*\n", "", text, count=1, flags=re.M):
-        atomic_write(p, text)
+        # Codex r7: the pending mark is saved FIRST; the page is written only when that save succeeded
+        if not plans_state_write(base, {"stamp": fp, "pending": sha(text)}):
+            return
+        try:
+            atomic_write(p, text)
+        except OSError as e:                # the page did not change: its old stamp must not stand for the new one
+            print(f"plans register: page not written ({e})", file=sys.stderr)
+            plans_state_write(base, {"stamp": None, "pending": pending})
+            return
         PLANS_WRITTEN["text"] = text
-        pending = sha(text)
+        return
     if st is not None:
         plans_state_write(base, {"stamp": fp, "pending": pending})
 

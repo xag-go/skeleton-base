@@ -12511,3 +12511,28 @@ class PlansRegisterTests(HomeBase):
                               capture_output=True, text=True).stdout
         self.assertIn("| left: 3 |", head)
         self.assertIsNone(json.loads(state.read_text()).get("pending"))
+
+    # ---- 1.8.26: Codex round 7 on c9ba470 (red first)
+    def test_a_read_only_state_file_does_not_lose_the_pending_register(self):
+        """Codex r7: the state file is readable but not writable. A non-committing run must not write the page
+        without its pending mark; the next two committing runs end with the new register committed."""
+        subprocess.run(["git", "init", "-q"], cwd=self.base)
+        plan = self.base / "plans" / "alpha.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_text(plan_text("doing", left="one"))
+        git(self.base, "add", "-A")
+        git(self.base, "commit", "-qm", "start")
+        B.daily_pages(self.base)                                 # pending, not committed
+        plan.write_text(plan_text("doing", left="one; two; three"))
+        state = self.base / B.PLANS_STAMP
+        os.chmod(state, 0o444)
+        try:
+            B.daily_pages(self.base)                             # non-committing run: state cannot be saved
+        finally:
+            os.chmod(state, 0o644)
+        B.watch_once(self.base, connect=False)
+        B.watch_once(self.base, connect=False)
+        head = subprocess.run(["git", "-C", str(self.base), "show", "HEAD:wiki/plans.md"],
+                              capture_output=True, text=True).stdout
+        self.assertIn("| left: 3 |", head)
+        self.assertIsNone(json.loads(state.read_text()).get("pending"))
