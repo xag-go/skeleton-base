@@ -6456,7 +6456,7 @@ class VaultTests(ToolHome):
         self.assertFalse(spared(doc(source="sk-proj-" + "Ab1" * 18)))                         # review M1: key in source
         self.assertFalse(spared(doc(source="AIzaSy" + "b" * 33)))
         self.assertFalse(spared(doc(source="x" * 40)))
-        self.assertFalse(spared(doc(label="AKIAIOSFODNN7EXAMPLE/wJalrXUtnFEMI+K7MDENG")))      # AWS-style, / and +
+        self.assertFalse(spared(doc(label="abcdEFGH1234/ijklMNOP5678+qrstUV")))                  # key with / and +
         self.assertFalse(spared(doc(label="a" * 31)))                                            # 31-char key
         self.assertFalse(spared(doc(last_error_message="401 bad key ya29.a0AfH6SM")))          # short Google token
         self.assertFalse(spared(doc(last_error_message="eyJhbGciOiJIUzI1NiJ9.e30")))           # JWT
