@@ -206,6 +206,7 @@ Instant and zero-touch
 import contextlib
 import datetime as dt
 import difflib
+import errno
 import fnmatch
 import hashlib
 import io
@@ -11839,6 +11840,9 @@ def vault_files(base, files, tool, root, undo=False, dry=False, what="the tool")
         vault_page(base)
     if log:
         log.append("warning: " + VAULT_WARN.format(what=what))
+        if not undo and vault_quarantine_on(base):
+            log.append("warning: engines.json says the vault is readable by agents (vault_readable_by_agents): a "
+                       "secret moved into it is not protected from them; watch quarantines instead of vaulting")
     return log
 
 
@@ -12083,6 +12087,7 @@ def revault(base, name=None, dry=False):
     one tool (engines/ folder name or tool id). Log lines never show contents."""
     base = pathlib.Path(base).resolve()
     entries = vault_entries(base)
+    quarantine = vault_quarantine_on(base)
     tool = engine_folder(base, name) if name else None
     log, changed = [], False
     for rel, e in sorted(entries.items()):
@@ -12107,6 +12112,12 @@ def revault(base, name=None, dry=False):
             continue
         if in_dir(dst, base) or not dst.is_absolute():
             log.append(f"skipped {rel}: its vault path {dst} is not outside the base")
+            continue
+        if quarantine and not isdir:                      # the vault is readable by agents: quarantine, never write in
+            try:
+                log.append(vault_quarantine_one(base, p, vault_root(base), dry))
+            except (SystemExit, OSError) as x:
+                log.append(f"skipped {rel}: {x} (tried again on the next run)")
             continue
         if dry:
             log.append(f"would re-vault: {rel}{'/' if isdir else ''} -> {dst}")
@@ -12211,14 +12222,60 @@ def vault_in_reg(parts, entries):
 VAULT_NEW_AGE = 5.0        # watch: a new secret file must be this many seconds old (the tool finished writing it)
 
 
+VAULT_QUARANTINE = ".quarantine"
+
+
+def vault_quarantine_on(base):
+    """engines.json "vault_readable_by_agents": true (only the boolean): the vault is readable by the AI agents, so
+    a new real secret file is quarantined instead of vaulted (moving it into that vault protects nothing)."""
+    return reg_load(base, ENGINES_REG).get("vault_readable_by_agents") is True
+
+
+def vault_quarantine_one(base, p, root, dry=False):
+    """Move the real file P (in the base) to ROOT/.quarantine/<UTC date>/<path below the base>, never over a file
+    there (name.1, name.2, ...), with a record file beside it (paths and time only). No link is left, no registry
+    entry is written. Returns the log line (paths only, never contents)."""
+    base = pathlib.Path(base).resolve()
+    rel = p.relative_to(base).as_posix()
+    now = dt.datetime.now(dt.timezone.utc)
+    dst = root / VAULT_QUARANTINE / now.strftime("%Y-%m-%d") / rel
+    n = 0
+    while os.path.lexists(dst) or os.path.lexists(str(dst) + ".quarantine.json"):
+        n += 1
+        dst = root / VAULT_QUARANTINE / now.strftime("%Y-%m-%d") / f"{rel}.{n}"
+    if dry:
+        return f"would quarantine: {rel} -> {dst}"
+    below = [d for d in reversed(dst.parent.parents) if d != root and in_dir(d, root)]
+    for d in [root, *below, dst.parent]:                  # every new folder from the vault down: mode 0700
+        if not d.is_dir():
+            os.mkdir(d, 0o700)
+            os.chmod(d, 0o700)
+    mode = stat.S_IMODE(os.lstat(p).st_mode)
+    try:
+        os.rename(p, dst)
+    except OSError as e:
+        if e.errno != errno.EXDEV:
+            raise
+        _revault_copy(p, dst, mode)
+        os.unlink(p)
+    rec = pathlib.Path(str(dst) + ".quarantine.json")
+    fd = os.open(str(rec), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump({"from": rel, "when": now.strftime("%Y-%m-%dT%H:%M:%SZ")}, f)
+    return (f"ALERT quarantined: {rel} -> {dst} (the vault is readable by agents: move it to your real vault and "
+            "rotate it; check git history, e.g. gitleaks)")
+
+
 def vault_new(base, dry=False, age=VAULT_NEW_AGE):
     """watch: vault each NEW real secret file in an engine's folder (the files doctor calls an ERROR, see
     vault_found), one file at a time: copied into the vault, then a link put in its place in one rename (the path is
     never missing). Mirrors, links, files the registry knows (revault does those) and files younger than AGE seconds
     (still being written) are left; exact git and Syncthing deny lines are written like `engine vault`. Log lines
-    name paths only, never contents: one line per file."""
+    name paths only, never contents: one line per file. With engines.json "vault_readable_by_agents": true each such
+    file is quarantined instead (vault_quarantine_one)."""
     base = pathlib.Path(base).resolve()
     entries, log, root = vault_entries(base), [], None
+    quarantine = vault_quarantine_on(base)
     for top, p in vault_found(base):
         parts = p.relative_to(base).as_posix().split("/")
         if top != "engines" or len(parts) < 3 or vault_in_reg(parts, entries):
@@ -12232,6 +12289,12 @@ def vault_new(base, dry=False, age=VAULT_NEW_AGE):
         if not in_dir(pathlib.Path(os.path.realpath(p)), base):
             continue                                  # never follow a link out of the base
         root = root or vault_root(base)
+        if quarantine:
+            try:
+                log.append(vault_quarantine_one(base, p, root, dry))
+            except (SystemExit, OSError) as e:
+                log.append(f"skipped {'/'.join(parts)}: {e} (tried again on the next pass)")
+            continue
         try:
             lg = vault_files(base, [(p, "/".join(parts[2:]))], parts[1], root, dry=dry,
                              what=f"engines/{parts[1]}")
@@ -12298,6 +12361,25 @@ def vault_rows(base):
         except SystemExit as e:
             rows.append(("ERROR", str(e)))
         rows.append(("INFO", f"{ok} secret(s) in the vault (links in the base; list: {VAULT_PAGE})"))
+    try:                                                  # quarantined files wait for the owner (never cleared here)
+        qd = vault_root(base) / VAULT_QUARANTINE
+        for dp, dns, fns in sorted(os.walk(qd)) if qd.is_dir() else []:
+            for f in sorted(fns):
+                if f.endswith((".quarantine.json", ".cleared")):
+                    continue
+                fp = os.path.join(dp, f)
+                if os.path.lexists(fp + ".cleared") or not os.path.isfile(fp):
+                    continue
+                src = os.path.relpath(fp, qd).split(os.sep, 1)[-1]
+                try:
+                    src = json.loads(read(pathlib.Path(fp + ".quarantine.json")) or "{}").get("from") or src
+                except ValueError:
+                    pass
+                rows.append(("ERROR", f"secret file quarantined: {fp} (from {src}): the vault is readable by agents, "
+                                      "so move it to your real vault and rotate it; check git history (gitleaks); "
+                                      f"then create {fp}.cleared or remove the entry"))
+    except (SystemExit, OSError):
+        pass
     return rows
 
 
