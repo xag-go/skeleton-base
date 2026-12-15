@@ -6,6 +6,7 @@ All people, projects and facts in these tests are fake.
 """
 import datetime as dt
 import contextlib
+import errno
 import hashlib
 import io
 import json
@@ -6658,15 +6659,93 @@ class VaultTests(ToolHome):
         self.assertEqual(sorted(p.name for p in q.parent.iterdir() if p.is_dir()), ["backups", "backups.1"])
         self.assertEqual((q.parent / "backups" / "x.json").read_text(), "SECRET-VALUE f\n")
 
+    def exdev(self, d):
+        """os.rename that refuses to move the folder D straight across (as another filesystem would)."""
+        real = os.rename
+
+        def fake(a, b, *x, **k):
+            if pathlib.Path(a) == d and not os.path.basename(str(b)).startswith("."):
+                raise OSError(errno.EXDEV, "cross-device")
+            return real(a, b, *x, **k)
+        return mock.patch.object(B.os, "rename", side_effect=fake)
+
     def test_revault_folder_quarantine_cleans_up_when_the_copy_fails(self):
         d = self.qfolder()
-        with mock.patch.object(B.shutil, "copytree", side_effect=OSError("disk full")):
+        with self.exdev(d), mock.patch.object(B.shutil, "copytree", side_effect=OSError("disk full")):
             log = B.revault(self.base)
         self.assertTrue(log[0].startswith("skipped engines/w/backups: disk full"), log)
-        self.assertTrue((d / "x.json").is_file())                                  # the source is untouched
+        self.assertEqual((d / "x.json").read_text(), "SECRET-VALUE f\n")           # put back where it was
+        self.assertEqual([n for n in os.listdir(d.parent) if "quarantin" in n], [])
         day = next((self.vault / ".quarantine").iterdir())
         self.assertEqual(os.listdir(day / "engines/w"), [])                        # no half folder, no temp name left
         self.assertTrue(B.revault(self.base)[0].startswith("ALERT quarantined: engines/w/backups/ -> "))
+
+    def test_revault_folder_across_filesystems_never_loses_a_late_write(self):
+        d = self.qfolder()
+        real, seen = B._tree_sha, []
+
+        def late(x):
+            r = real(x)
+            if not seen and ".quarantining-" in str(x):
+                seen.append(1)                                                    # the tool writes again after the hash
+                d.mkdir()                                                         # P is free: it makes a NEW folder
+                (d / "new.json").write_text("SECRET-VALUE late\n")
+            return r
+        with self.exdev(d), mock.patch.object(B, "_tree_sha", side_effect=late):
+            log = B.revault(self.base)
+        self.assertTrue(log[0].startswith("ALERT quarantined: engines/w/backups/ -> "), log)
+        self.assertEqual(seen, [1])
+        self.assertEqual((d / "new.json").read_text(), "SECRET-VALUE late\n")      # the new write is kept
+        q = next((self.vault / ".quarantine").rglob("backups"))
+        self.assertEqual((q / "x.json").read_text(), "SECRET-VALUE f\n")
+        self.assertEqual(stat_mode(q / "x.json"), 0o600)
+        self.assertEqual([n for n in os.listdir(d.parent) if "quarantin" in n], [])
+
+    def test_revault_folder_same_filesystem_is_one_rename_with_no_copy(self):
+        d = self.qfolder()
+        with mock.patch.object(B.shutil, "copytree", side_effect=AssertionError("no copy")), \
+                mock.patch.object(B.shutil, "rmtree", side_effect=AssertionError("no delete")):
+            log = B.revault(self.base)
+        self.assertTrue(log[0].startswith("ALERT quarantined: engines/w/backups/ -> "), log)
+        self.assertFalse(os.path.lexists(d))
+
+    def test_quarantine_ignores_a_stale_cleared_marker(self):
+        d = self.qfolder()
+        day = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+        q = self.vault / ".quarantine" / day / "engines/w/backups"
+        q.parent.mkdir(parents=True, mode=0o700)
+        pathlib.Path(str(q) + ".cleared").write_text("")                           # left behind by an old, removed entry
+        self.assertTrue(B.revault(self.base)[0].startswith("ALERT quarantined: engines/w/backups/ -> "))
+        self.assertTrue((q.parent / "backups.1/x.json").is_file())
+        errs = [t for lv, t in B.vault_rows(self.base) if lv == "ERROR" and "secret file quarantined:" in t]
+        self.assertEqual(len(errs), 2, errs)
+
+    def test_revault_folder_entry_vanishing_skips_that_entry_only(self):
+        d = self.qfolder()
+        with mock.patch.object(B, "_tree_newest", side_effect=FileNotFoundError("gone")):
+            log = B.revault(self.base)
+        self.assertTrue(log and all(x.startswith("skipped ") for x in log), log)
+        self.assertTrue((d / "x.json").is_file())
+
+    def test_quarantine_refuses_pipes_and_links_at_the_moment_of_use(self):
+        d = self.qfolder()
+        fifo = d / "pipe"
+        os.mkfifo(fifo)
+        with self.assertRaises(OSError):                                           # hashing never blocks on a pipe
+            B._safe_sha(fifo)
+        with self.assertRaises(OSError):
+            B._revault_copy(fifo, self.tmp / "copy-of-pipe")
+        self.assertFalse((self.tmp / "copy-of-pipe").exists() and (self.tmp / "copy-of-pipe").read_bytes())
+        lnk = self.tmp / "a-link"
+        os.symlink(str(d / "x.json"), lnk)
+        with self.assertRaises(OSError):
+            B._safe_sha(lnk)                                                       # a link is never read through
+        link_in_base = self.base / "engines/w/linkonly"
+        os.symlink(str(d / "x.json"), link_in_base)
+        with self.assertRaises(OSError):                                           # not taken for a file (no hard link made)
+            B.vault_quarantine_one(self.base, link_in_base, B.vault_root(self.base))
+        self.assertTrue(os.path.islink(link_in_base))
+        self.assertFalse((self.vault / ".quarantine").exists())
 
     def test_watch_vaults_new_secrets_even_before_any_engine_vault(self):
         for f in self.SECRETS + self.KEEP:

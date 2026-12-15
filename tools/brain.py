@@ -11924,8 +11924,10 @@ def _file_sig(p):
 
 def _revault_copy(src, tmp, mode=0o600):
     """Copy the bytes of SRC (never through a link) into the NEW file TMP (mode MODE) and fsync it."""
-    fi = os.open(str(src), os.O_RDONLY | os.O_NOFOLLOW)
+    fi = os.open(str(src), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
+        if not stat.S_ISREG(os.fstat(fi).st_mode):
+            raise OSError(f"{src} is not a plain file")
         fo = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
         try:
             while True:
@@ -12159,9 +12161,9 @@ def revault(base, name=None, dry=False):
             log.append(f"skipped {rel}: its vault path {dst} is not outside the base")
             continue
         if quarantine:                                    # the vault is readable by agents: quarantine, never write in
-            if time.time() - (_tree_newest(p) if isdir else st.st_mtime) < VAULT_NEW_AGE:
-                continue                                  # still being written: the next pass
             try:
+                if time.time() - (_tree_newest(p) if isdir else st.st_mtime) < VAULT_NEW_AGE:
+                    continue                              # still being written: the next pass
                 log.append(vault_quarantine_one(base, p, vault_root(base), dry))
             except (SystemExit, OSError) as x:
                 log.append(f"skipped {rel}: {x} (tried again on the next run)")
@@ -12303,11 +12305,27 @@ def _tree_newest(d):
     return new
 
 
+def _safe_sha(p):
+    """sha256 of the plain file P; never follows a link, never blocks on a pipe (OSError for anything else)."""
+    fd = os.open(str(p), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{p} is not a plain file")
+        h = hashlib.sha256()
+        while True:
+            b = os.read(fd, 1 << 20)
+            if not b:
+                return h.hexdigest()
+            h.update(b)
+    finally:
+        os.close(fd)
+
+
 def _tree_sha(d):
     """One hash for the names and bytes of every file below the folder D (raises OSError like _tree_files)."""
     h = hashlib.sha256()
     for r, fp in _tree_files(d):
-        h.update(r.encode() + b"\0" + _file_sha(fp).encode() + b"\0")
+        h.update(r.encode() + b"\0" + _safe_sha(fp).encode() + b"\0")
     return h.hexdigest()
 
 
@@ -12335,30 +12353,69 @@ def vault_quarantine_dup(root, rel, p):
     return None
 
 
-def _quarantine_dir(p, dst, before):
-    """Copy the folder P to the new name DST (claimed with mkdir, never over anything), check the copy against
-    BEFORE (the hash taken before) and that P did not change, then remove P. Nothing in P is followed as a link."""
+def _fsync_tree(d):
+    """fsync every file and folder below D (and D itself), bottom-up; links are skipped."""
+    for dp, dns, fns in os.walk(d, topdown=False):
+        for n in fns:
+            fp = os.path.join(dp, n)
+            if stat.S_ISREG(os.lstat(fp).st_mode):
+                fd = os.open(fp, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+        _fsync_dir(dp)
+
+
+def _quarantine_dir(p, dst):
+    """Move the folder P to the new name DST (claimed with mkdir, never over anything). First P is taken out of the
+    tool's way with ONE atomic rename (so nothing can be written into a folder that is about to be deleted): straight
+    into DST on the same filesystem; across filesystems to a staging name next to P, then copied, checked and
+    fsynced, then removed. A failure puts P back. Nothing is followed as a link."""
     os.mkdir(dst, 0o700)                                   # FileExistsError: the name is taken, caller tries the next
-    tmp = dst.with_name(f".{dst.name}.quarantine-tmp")
+    stage = None
     try:
-        shutil.copytree(p, tmp, symlinks=True, copy_function=lambda a, b: _revault_copy(a, b, 0o600))
-        for dp, dns, fns in os.walk(tmp):
-            os.chmod(dp, 0o700)
-        if _tree_sha(tmp) != before or _tree_sha(p) != before:
-            raise OSError(f"{p} changed during the copy")
-        os.rename(tmp, dst)                                # replaces the empty folder we just made
+        try:
+            os.rename(p, dst)                              # replaces the empty folder we just made
+        except OSError as e:
+            if e.errno != errno.EXDEV:
+                raise
+            stage = p.with_name(f".{p.name}.quarantining-{os.getpid()}")
+            os.rename(p, stage)
+            tmp = dst.with_name(f".{dst.name}.quarantine-tmp")
+            try:
+                before = _tree_sha(stage)                  # OSError: a link or special file appeared: put it back
+                shutil.copytree(stage, tmp, symlinks=True, copy_function=lambda a, b: _revault_copy(a, b, 0o600))
+                for dp, dns, fns in os.walk(tmp):
+                    os.chmod(dp, 0o700)
+                if _tree_sha(tmp) != before:
+                    raise OSError(f"{p} changed during the copy")
+                _fsync_tree(tmp)
+                os.rename(tmp, dst)
+                _fsync_dir(dst.parent)
+            except BaseException:
+                shutil.rmtree(tmp, ignore_errors=True)
+                raise
     except BaseException:
-        shutil.rmtree(tmp, ignore_errors=True)
+        if stage and os.path.lexists(stage) and not os.path.lexists(p):
+            os.rename(stage, p)                            # back where it was: the next run tries again
         try:
             os.rmdir(dst)
         except OSError:
             pass
         raise
-    try:
-        shutil.rmtree(p)
-    except OSError as e:
-        raise OSError(f"{p} was copied to the quarantine but could not be fully removed ({e.strerror or e}); "
-                      "remove it by hand") from e
+    for dp, dns, fns in os.walk(dst):                      # the owner only, like a quarantined file
+        os.chmod(dp, 0o700)
+        for n in fns:
+            fp = os.path.join(dp, n)
+            if stat.S_ISREG(os.lstat(fp).st_mode):
+                os.chmod(fp, 0o600)
+    if stage:
+        try:
+            shutil.rmtree(stage)
+        except OSError as e:
+            raise OSError(f"{p} was copied to the quarantine but its old copy {stage} could not be fully removed "
+                          f"({e.strerror or e}); remove it by hand") from e
 
 
 def vault_quarantine_one(base, p, root, dry=False):
@@ -12370,9 +12427,12 @@ def vault_quarantine_one(base, p, root, dry=False):
     base = pathlib.Path(base).resolve()
     rel = p.relative_to(base).as_posix()
     now = dt.datetime.now(dt.timezone.utc)
-    isdir = p.is_dir() and not p.is_symlink()
+    m = os.lstat(p).st_mode                                # never a link: it would be followed below
+    if not (stat.S_ISREG(m) or stat.S_ISDIR(m)):
+        raise OSError(f"{p} is not a plain file or folder now")
+    isdir = stat.S_ISDIR(m)
     if isdir:
-        before = _tree_sha(p)                              # OSError: a link or a special file inside: skip, retry
+        _tree_sha(p)                              # OSError: a link or a special file inside: skip, retry
     same = vault_quarantine_dup(root, rel, p)
     if same:
         return f"already quarantined: {rel} (same content as {same}; left in place)"
@@ -12394,17 +12454,17 @@ def vault_quarantine_one(base, p, root, dry=False):
     while True:
         dst = parent / (p.name if n == 0 else f"{p.name}.{n}")
         rec = pathlib.Path(str(dst) + ".quarantine.json")
-        if os.path.lexists(dst) or os.path.lexists(rec):
+        if os.path.lexists(dst) or os.path.lexists(rec) or os.path.lexists(str(dst) + ".cleared"):
             n += 1
             continue
         if dry:
             return f"would quarantine: {rel} -> {dst}"
         try:
             if isdir:
-                _quarantine_dir(p, dst, before)
+                _quarantine_dir(p, dst)
             else:
                 try:
-                    os.link(p, dst)                            # claims the name: fails when it exists
+                    os.link(p, dst, follow_symlinks=False)     # claims the name: fails when it exists
                     os.chmod(dst, 0o600)
                 except FileExistsError:
                     raise
