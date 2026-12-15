@@ -1,0 +1,3 @@
+bump: patch
+- `init` and updates now replace the kit files (including `tools/brain.py` itself) in one step: a program that reads a file while it is being replaced, or a crash in the middle, can no longer see a half-written file.
+ With `"vault_readable_by_agents": true`, a vaulted folder that a tool replaced with a real folder is now quarantined in `<vault>/.quarantine/<date>/`, like a file, instead of being copied back into the vault. It waits until nothing inside has changed for a few seconds, is skipped (and tried again next run) when it holds a link or a special file, and is not copied twice when the same content is already quarantined. `doctor` reports each file inside it as an ERROR until you move it to a real vault and add one `.cleared` marker next to the folder.
