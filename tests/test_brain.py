@@ -6402,11 +6402,89 @@ class VaultTests(ToolHome):
         p = self.tool_rewrite("engines/w/.credentials.json", "SECRET-VALUE new\n")
         self.set_readable()
         old_vault = (self.vault / "w/.credentials.json").read_text()
+        os.utime(p, (time.time() - 60,) * 2)
         log = B.revault(self.base)
         self.assertTrue(any(x.startswith("ALERT quarantined: engines/w/.credentials.json") for x in log), log)
         self.assertFalse(os.path.lexists(p))
         self.assertEqual((self.vault / "w/.credentials.json").read_text(), old_vault)   # vault not written
         r = self.ok_env("engine", "vault", "w", "--dry-run", "--base", str(self.base))
+
+    def test_credential_config_review_cases(self):
+        """Inputs the review found passing wrongly: pypirc `:` and continuation, BOM, quoted npm key, URL creds."""
+        def sec(name, text):
+            p = self.tmp / name
+            p.write_bytes(text if isinstance(text, bytes) else text.encode())
+            return B.credential_config_has_auth(p)
+        self.assertTrue(sec(".pypirc", "[pypi]\nusername: __token__\npassword: pypi-SECRET\n"))
+        self.assertTrue(sec(".pypirc", "[pypi]\npassword =\n    pypi-SECRET\n"))
+        self.assertTrue(sec(".pypirc", "[pypi]\n#password: pypi-SECRET\n"))
+        self.assertTrue(sec(".pypirc", "password=abc\n"))                          # no section: parse error = secret
+        self.assertTrue(sec(".pypirc", "[pypi]\nrepository = https://u:s3cret@host/\n"))
+        self.assertFalse(sec(".pypirc", "[pypi]\nusername = bob\npassword = ${PYPI_PW}\n"))
+        self.assertTrue(sec(".npmrc", b"\xef\xbb\xbf_authToken=abc\n"))
+        self.assertTrue(sec(".npmrc", '"//r.example/:_authToken"=abc\n'))
+        self.assertTrue(sec(".npmrc", "registry=https://u:pw@r.example/\n"))
+        self.assertFalse(sec(".npmrc", "registry=https://r.example/\n"))
+
+    def test_quarantine_refuses_a_linked_folder_in_the_vault(self):
+        self.set_readable()
+        day = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+        pub = self.base / "pub"
+        (pub / "engines/w").mkdir(parents=True)
+        (self.vault / ".quarantine").mkdir(parents=True, mode=0o700)
+        os.symlink(str(pub), self.vault / ".quarantine" / day)
+        f = self.old("engines/w/.env.bak-z", "SECRET-VALUE z\n")
+        log = [x for x in B.vault_new(self.base, age=0) if ".env.bak-z" in x]
+        self.assertTrue(log and log[0].startswith("skipped engines/w/.env.bak-z"), log)
+        self.assertTrue(f.is_file())
+        self.assertEqual(list(pub.rglob("*")), [pub / "engines", pub / "engines/w"])
+        r = self.hb("doctor", "--base", str(self.base))
+        self.assertIn("not in the vault: engines/w/.env.bak-z", r.stdout)
+
+    def test_quarantine_claims_the_name_and_sets_mode(self):
+        self.set_readable()
+        f = self.old("engines/w/.env.bak-m", "SECRET-VALUE m\n")
+        f.chmod(0o644)
+        day = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+        pre = self.vault / ".quarantine" / day / "engines/w"
+        pre.mkdir(parents=True, mode=0o700)
+        (pre / ".env.bak-m").write_text("EARLIER")                                # an earlier copy: never replaced
+        B.vault_new(self.base, age=0)
+        self.assertEqual((pre / ".env.bak-m").read_text(), "EARLIER")
+        self.assertEqual((pre / ".env.bak-m.1").read_text(), "SECRET-VALUE m\n")
+        self.assertEqual(stat_mode(pre / ".env.bak-m.1"), 0o600)
+        self.assertFalse(f.exists())
+
+    def test_quarantine_record_failure_says_the_file_was_moved(self):
+        self.set_readable()
+        self.old("engines/w/.env.bak-n", "SECRET-VALUE n\n")
+        real = os.open
+        def deny(path, flags, *a, **k):
+            if str(path).endswith(".quarantine.json"):
+                raise OSError(13, "denied")
+            return real(path, flags, *a, **k)
+        with mock.patch("os.open", deny):
+            log = [x for x in B.vault_new(self.base, age=0) if ".env.bak-n" in x]
+        self.assertTrue(log[0].startswith("ALERT quarantined: engines/w/.env.bak-n -> ") and "WAS moved" in log[0], log)
+
+    def test_revault_quarantine_age_dedupe_and_doctor(self):
+        self.ok_env("engine", "vault", "w", "--base", str(self.base))
+        p = self.tool_rewrite("engines/w/.credentials.json", "SECRET-VALUE new\n")
+        self.set_readable()
+        os.utime(p, None)                                                          # just written: left for the next pass
+        self.assertEqual(B.revault(self.base), [])
+        self.assertTrue(p.is_file())
+        os.utime(p, (time.time() - 60,) * 2)
+        self.assertTrue(B.revault(self.base)[0].startswith("ALERT quarantined: engines/w/.credentials.json"))
+        rows = B.vault_rows(self.base)
+        self.assertTrue(any(lv == "WARN" and "vault link broken: engines/w/.credentials.json" in t for lv, t in rows))
+        self.assertTrue(any(lv == "ERROR" and "secret file quarantined:" in t and "(from engines/w/.credentials.json)" in t
+                            for lv, t in rows), rows)
+        self.write(self.base, "engines/w/.credentials.json", "SECRET-VALUE new\n").chmod(0o600)   # same bytes again
+        os.utime(p, (time.time() - 60,) * 2)
+        self.assertEqual(B.revault(self.base)[0].split(" (")[0], "already quarantined: engines/w/.credentials.json")
+        self.assertTrue(p.is_file())                                               # left in place, no .1 copy
+        self.assertEqual(len(list((self.vault / ".quarantine").rglob(".credentials.json*"))), 2)   # file + record
 
     def test_watch_vaults_new_secrets_even_before_any_engine_vault(self):
         for f in self.SECRETS + self.KEEP:

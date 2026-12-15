@@ -1,1 +1,2 @@
 New opt-in setting `"vault_readable_by_agents": true` in `engines.json`, for installs where the AI agents can read the vault folder. `watch` then moves each new secret file to `<vault>/.quarantine/<date>/` instead of vaulting it, and `doctor` reports every quarantined file as an ERROR until you move it to a real vault, rotate it and add a `.cleared` marker.
+ Quarantine refuses to write through a linked folder in the vault, never replaces an earlier quarantined file, and does not make a new copy when the same content is already quarantined.

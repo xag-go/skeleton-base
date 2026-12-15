@@ -11515,13 +11515,16 @@ def vault_runtime(rel):
 CRED_CONFIG_NAMES = (".npmrc", ".pypirc")   # secret only when the file's CONTENT holds a credential
 CRED_CONFIG_MAX = 64 * 1024
 _CRED_ENV_REF = re.compile(r"""^["']?\$\{[A-Za-z_][A-Za-z0-9_]*\}["']?$""")
+_CRED_URL = re.compile(r"://[^/\s:@]+:[^/\s@]+@")          # user:password@ inside a URL
+_CRED_LINE = re.compile(r"^\s*([^=:]+?)\s*[=:]\s*(.*)$")
 
 
 def credential_config_has_auth(path):
     """True when the .npmrc / .pypirc at PATH holds (or may hold) a credential. Fails closed: not a regular file,
-    unreadable, over 64 KiB, binary or not UTF-8 = True. A value that is only ${ENV_VAR} is no credential; a
-    commented-out line counts when it holds a literal value. (npm: a `username` only matters with a `_password`,
-    which is already a credential alone.)"""
+    unreadable, over 64 KiB, binary, not UTF-8 or (.pypirc) not parseable = True. A value that is only ${ENV_VAR} is
+    no credential; a commented-out line counts when it holds a literal value; a URL with user:password@ counts.
+    .npmrc: `_auth`, `_authToken`, `_password` keys (quoted keys too). .pypirc: `password` / `token` in any section,
+    `=` or `:`, also on an indented continuation line (parsed like configparser does)."""
     try:
         p = pathlib.Path(path)
         if not p.is_file() or p.stat().st_size > CRED_CONFIG_MAX:
@@ -11529,21 +11532,42 @@ def credential_config_has_auth(path):
         raw = p.read_bytes()
         if len(raw) > CRED_CONFIG_MAX or b"\0" in raw:
             return True
-        text = raw.decode("utf-8")
+        text = raw.decode("utf-8-sig")
     except (OSError, ValueError):
         return True
     npm = p.name.lower() == ".npmrc"
+    literal = lambda v: bool(v) and not _CRED_ENV_REF.match(v)
     for line in text.splitlines():
         line = line.strip().lstrip("#;").strip()
-        if "=" not in line:
+        m = _CRED_LINE.match(line) if (npm is False) else None
+        if npm:
+            if "=" not in line:
+                continue
+            key, _, val = line.partition("=")
+        elif m:
+            key, val = m.group(1), m.group(2)
+        else:
             continue
-        key, _, val = line.partition("=")
-        key, val = key.strip().lower(), val.strip()
-        if not val or _CRED_ENV_REF.match(val):
+        key, val = key.strip().strip("\"'").strip().lower(), val.strip()
+        if not literal(val):
             continue
+        if _CRED_URL.search(val):
+            return True
         if npm and (key in ("_auth", "_authtoken", "_password") or key.endswith((":_auth", ":_authtoken", ":_password"))):
             return True
         if not npm and key in ("password", "token"):
+            return True
+    if not npm:
+        import configparser
+        cp = configparser.RawConfigParser(strict=False, interpolation=None)
+        try:
+            cp.read_string(text)
+            for sec in cp.sections():
+                for k, v in cp.items(sec):
+                    v = " ".join(v.split())
+                    if literal(v) and (k.lower() in ("password", "token") or _CRED_URL.search(v)):
+                        return True
+        except configparser.Error:
             return True
     return False
 
@@ -12114,6 +12138,8 @@ def revault(base, name=None, dry=False):
             log.append(f"skipped {rel}: its vault path {dst} is not outside the base")
             continue
         if quarantine and not isdir:                      # the vault is readable by agents: quarantine, never write in
+            if time.time() - st.st_mtime < VAULT_NEW_AGE:
+                continue                                  # still being written: the next pass
             try:
                 log.append(vault_quarantine_one(base, p, vault_root(base), dry))
             except (SystemExit, OSError) as x:
@@ -12231,39 +12257,89 @@ def vault_quarantine_on(base):
     return reg_load(base, ENGINES_REG).get("vault_readable_by_agents") is True
 
 
+def vault_quarantine_dup(root, rel, p):
+    """An uncleared quarantined copy of REL with the same bytes as P is already there: its path, else None."""
+    qd = root / VAULT_QUARANTINE
+    if not qd.is_dir() or qd.is_symlink():
+        return None
+    sha = None
+    for dp, dns, fns in os.walk(qd):
+        for f in fns:
+            if not f.endswith(".quarantine.json"):
+                continue
+            q = pathlib.Path(dp) / f[:-len(".quarantine.json")]
+            try:
+                if json.loads(read(pathlib.Path(dp) / f) or "{}").get("from") != rel or not q.is_file() \
+                        or q.is_symlink() or os.path.lexists(str(q) + ".cleared"):
+                    continue
+                sha = sha or _file_sha(p)
+                if _file_sha(q) == sha:
+                    return q
+            except (OSError, ValueError):
+                continue
+    return None
+
+
 def vault_quarantine_one(base, p, root, dry=False):
     """Move the real file P (in the base) to ROOT/.quarantine/<UTC date>/<path below the base>, never over a file
-    there (name.1, name.2, ...), with a record file beside it (paths and time only). No link is left, no registry
-    entry is written. Returns the log line (paths only, never contents)."""
+    there (the name is claimed atomically: name, name.1, name.2, ...), mode 0600, with a record file beside it
+    (paths and time only). Refuses (OSError) when a folder on the way is a link or leaves the vault. No link is
+    left, no registry entry is written. Returns the log line (paths only, never contents)."""
     base = pathlib.Path(base).resolve()
     rel = p.relative_to(base).as_posix()
     now = dt.datetime.now(dt.timezone.utc)
-    dst = root / VAULT_QUARANTINE / now.strftime("%Y-%m-%d") / rel
+    same = vault_quarantine_dup(root, rel, p)
+    if same:
+        return f"already quarantined: {rel} (same content as {same}; left in place)"
+    day = root / VAULT_QUARANTINE / now.strftime("%Y-%m-%d")
+    cur = root
+    for c in [VAULT_QUARANTINE, now.strftime("%Y-%m-%d"), *rel.split("/")[:-1]]:
+        cur = cur / c
+        if os.path.islink(cur) or (os.path.lexists(cur) and not os.path.isdir(cur)):
+            raise OSError(f"{cur} is a link or not a folder: the vault is not trusted here")
+        if not os.path.lexists(cur) and not dry:
+            if cur.parent == root and not root.is_dir():
+                os.mkdir(root, 0o700)
+            os.mkdir(cur, 0o700)
+            os.chmod(cur, 0o700)
+    parent = cur
+    if not dry and not in_dir(pathlib.Path(os.path.realpath(parent)), pathlib.Path(os.path.realpath(root))):
+        raise OSError(f"{parent} is outside the vault")
     n = 0
-    while os.path.lexists(dst) or os.path.lexists(str(dst) + ".quarantine.json"):
-        n += 1
-        dst = root / VAULT_QUARANTINE / now.strftime("%Y-%m-%d") / f"{rel}.{n}"
-    if dry:
-        return f"would quarantine: {rel} -> {dst}"
-    below = [d for d in reversed(dst.parent.parents) if d != root and in_dir(d, root)]
-    for d in [root, *below, dst.parent]:                  # every new folder from the vault down: mode 0700
-        if not d.is_dir():
-            os.mkdir(d, 0o700)
-            os.chmod(d, 0o700)
-    mode = stat.S_IMODE(os.lstat(p).st_mode)
+    while True:
+        dst = parent / (p.name if n == 0 else f"{p.name}.{n}")
+        rec = pathlib.Path(str(dst) + ".quarantine.json")
+        if os.path.lexists(dst) or os.path.lexists(rec):
+            n += 1
+            continue
+        if dry:
+            return f"would quarantine: {rel} -> {dst}"
+        try:
+            try:
+                os.link(p, dst)                                # claims the name: fails when it exists
+                os.chmod(dst, 0o600)
+            except FileExistsError:
+                raise
+            except OSError:                                    # other filesystem / no hard links: copy
+                _revault_copy(p, dst, 0o600)                   # O_EXCL: never over a file
+            os.unlink(p)
+        except FileExistsError:
+            n += 1
+            continue
+        break
+    _fsync_dir(parent)
+    out = (f"ALERT quarantined: {rel} -> {dst} (the vault is readable by agents: move it to your real vault and "
+           "rotate it; check git history, e.g. gitleaks)")
     try:
-        os.rename(p, dst)
+        fd = os.open(str(rec), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump({"from": rel, "when": now.strftime("%Y-%m-%dT%H:%M:%SZ")}, f)
+            f.flush()
+            os.fsync(f.fileno())
     except OSError as e:
-        if e.errno != errno.EXDEV:
-            raise
-        _revault_copy(p, dst, mode)
-        os.unlink(p)
-    rec = pathlib.Path(str(dst) + ".quarantine.json")
-    fd = os.open(str(rec), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump({"from": rel, "when": now.strftime("%Y-%m-%dT%H:%M:%SZ")}, f)
-    return (f"ALERT quarantined: {rel} -> {dst} (the vault is readable by agents: move it to your real vault and "
-            "rotate it; check git history, e.g. gitleaks)")
+        out = (f"ALERT quarantined: {rel} -> {dst} (the file WAS moved, but its record file failed: {e}; the vault "
+               "is readable by agents: move it to your real vault and rotate it)")
+    return out
 
 
 def vault_new(base, dry=False, age=VAULT_NEW_AGE):
@@ -12363,13 +12439,19 @@ def vault_rows(base):
         rows.append(("INFO", f"{ok} secret(s) in the vault (links in the base; list: {VAULT_PAGE})"))
     try:                                                  # quarantined files wait for the owner (never cleared here)
         qd = vault_root(base) / VAULT_QUARANTINE
-        for dp, dns, fns in sorted(os.walk(qd)) if qd.is_dir() else []:
+        shown = more = 0
+        for dp, dns, fns in os.walk(qd) if qd.is_dir() and not qd.is_symlink() else []:
+            dns.sort()
             for f in sorted(fns):
                 if f.endswith((".quarantine.json", ".cleared")):
                     continue
                 fp = os.path.join(dp, f)
                 if os.path.lexists(fp + ".cleared") or not os.path.isfile(fp):
                     continue
+                if shown >= 1000:
+                    more += 1
+                    continue
+                shown += 1
                 src = os.path.relpath(fp, qd).split(os.sep, 1)[-1]
                 try:
                     src = json.loads(read(pathlib.Path(fp + ".quarantine.json")) or "{}").get("from") or src
@@ -12378,6 +12460,8 @@ def vault_rows(base):
                 rows.append(("ERROR", f"secret file quarantined: {fp} (from {src}): the vault is readable by agents, "
                                       "so move it to your real vault and rotate it; check git history (gitleaks); "
                                       f"then create {fp}.cleared or remove the entry"))
+        if more:
+            rows.append(("ERROR", f"... and {more} more quarantined secret file(s) in {qd}"))
     except (SystemExit, OSError):
         pass
     return rows
