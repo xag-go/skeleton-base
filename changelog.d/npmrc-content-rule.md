@@ -1,0 +1,1 @@
+A `.npmrc` or `.pypirc` file now counts as a secret file only when its content holds a credential (a token, password or `_auth` line). A plugin file that only names a registry is no longer reported by `doctor` or moved to the vault by `watch`, so plugin updates stop looping.

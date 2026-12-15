@@ -6259,6 +6259,59 @@ class VaultTests(ToolHome):
         r = self.ok_env("watch", "--once", "--no-commit", "--no-connect", "--base", str(self.base))
         self.assertNotIn("vault", json.loads(r.stdout.strip().splitlines()[-1]))      # nothing new: no line
 
+    def test_credential_config_helper_reads_the_content(self):
+        """.npmrc / .pypirc are secret only when the content holds a credential; unreadable = secret (1.8.27)."""
+        d = pathlib.Path(tempfile.mkdtemp(prefix="cred-"))
+        self.addCleanup(shutil.rmtree, d, True)
+
+        def sec(name, text):
+            f = d / name
+            f.write_bytes(text if isinstance(text, bytes) else text.encode())
+            r = B.credential_config_has_auth(f)
+            f.unlink()
+            return r
+        for t in ("registry=https://r.example/\nalways-auth=false\nstrict-ssl=true\n@s:registry=https://r.example/\n",
+                  "email=a@example.invalid\n", "_authToken=${NPM_TOKEN}\n", "# _authToken=${NPM_TOKEN}\n",
+                  "//r.example/:_authToken=\"${NPM_TOKEN}\"\n", "username=bob\n", "_authToken=\n", ""):
+            self.assertFalse(sec(".npmrc", t), t)
+        for t in ("_authToken=abc123\n", "//r.example/:_authToken=x\n", "  _AUTH=Zm9v\n", "_password=Zm9v\n",
+                  "username=bob\n//r.example/:_password=Zm9v\n", "# _authToken=x\n", "; _auth=eA==\n",
+                  "registry=https://r.example/\n//r.example/:_authToken=x\n", b"\xff\xfe_x", b"a=b\0\n",
+                  "# " + "x" * 70000):
+            self.assertTrue(sec(".npmrc", t), t)
+        for t in ("[distutils]\nindex-servers = pypi\n[pypi]\nrepository = https://r.example/\nusername = bob\n",
+                  "[pypi]\npassword = ${PYPI_TOKEN}\n", "[pypi]\npassword =\n"):
+            self.assertFalse(sec(".pypirc", t), t)
+        for t in ("[pypi]\nusername = __token__\npassword = pypi-AgEI\n", "[pypi]\nTOKEN=abc\n",
+                  "[pypi]\n# password = hunter2\n"):
+            self.assertTrue(sec(".pypirc", t), t)
+        self.assertTrue(B.credential_config_has_auth(d / "missing"))             # unreadable / not a file
+        (d / "sub").mkdir()
+        self.assertTrue(B.credential_config_has_auth(d / "sub"))
+        self.assertTrue(B.vault_secret_name(".netrc"))                           # other names: by name, as before
+        self.assertTrue(B.vault_secret_name("prod.env"))
+        self.assertTrue(B.vault_secret_name(".npmrc"))                           # no path given: by name
+
+    def test_npmrc_without_a_credential_is_not_a_secret_file(self):
+        """A plugin's registry-only .npmrc: no doctor ERROR, watch leaves it; with a token it is vaulted (1.8.27)."""
+        reg = self.old("engines/w/plug/.npmrc", "registry=https://r.example/\nemail=a@example.invalid\n")
+        pyp = self.old("engines/w/plug/.pypirc", "[pypi]\nusername = bob\n")
+        r = self.hb("doctor", "--base", str(self.base))
+        self.assertNotIn("plug/.npmrc", r.stdout)
+        self.assertNotIn("plug/.pypirc", r.stdout)
+        r = self.ok_env("watch", "--once", "--no-commit", "--no-connect", "--base", str(self.base))
+        self.assertNotIn("plug/.npmrc", json.loads(r.stdout.strip().splitlines()[-1]).get("vault", ""))
+        self.assertFalse(reg.is_symlink())
+        self.assertFalse(pyp.is_symlink())
+        tok = self.old("engines/w/plug2/.npmrc", "registry=https://r.example/\n//r.example/:_authToken=SECRET-VALUE\n")
+        r = self.hb("doctor", "--base", str(self.base))
+        self.assertIn("not in the vault: engines/w/plug2/.npmrc", r.stdout)
+        self.assertNotIn("engines/w/plug/.npmrc", r.stdout)
+        r = self.ok_env("watch", "--once", "--no-commit", "--no-connect", "--base", str(self.base))
+        self.assertIn("vaulted: engines/w/plug2/.npmrc -> ", json.loads(r.stdout.strip().splitlines()[-1])["vault"])
+        self.assertTrue(tok.is_symlink())
+        self.assertFalse(reg.is_symlink())
+
     def test_watch_vaults_new_secrets_even_before_any_engine_vault(self):
         for f in self.SECRETS + self.KEEP:
             os.utime(self.base / f, (time.time() - 60, time.time() - 60))

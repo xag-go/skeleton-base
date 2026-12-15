@@ -11511,8 +11511,47 @@ def vault_runtime(rel):
     return any(rel == g or rel.startswith(g + "/") for g in VAULT_RUNTIME)
 
 
-def vault_secret_name(name, top=False, in_secret_dir=False):
+CRED_CONFIG_NAMES = (".npmrc", ".pypirc")   # secret only when the file's CONTENT holds a credential
+CRED_CONFIG_MAX = 64 * 1024
+_CRED_ENV_REF = re.compile(r"""^["']?\$\{[A-Za-z_][A-Za-z0-9_]*\}["']?$""")
+
+
+def credential_config_has_auth(path):
+    """True when the .npmrc / .pypirc at PATH holds (or may hold) a credential. Fails closed: not a regular file,
+    unreadable, over 64 KiB, binary or not UTF-8 = True. A value that is only ${ENV_VAR} is no credential; a
+    commented-out line counts when it holds a literal value. (npm: a `username` only matters with a `_password`,
+    which is already a credential alone.)"""
+    try:
+        p = pathlib.Path(path)
+        if not p.is_file() or p.stat().st_size > CRED_CONFIG_MAX:
+            return True
+        raw = p.read_bytes()
+        if len(raw) > CRED_CONFIG_MAX or b"\0" in raw:
+            return True
+        text = raw.decode("utf-8")
+    except (OSError, ValueError):
+        return True
+    npm = p.name.lower() == ".npmrc"
+    for line in text.splitlines():
+        line = line.strip().lstrip("#;").strip()
+        if "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        key, val = key.strip().lower(), val.strip()
+        if not val or _CRED_ENV_REF.match(val):
+            continue
+        if npm and (key in ("_auth", "_authtoken", "_password") or key.endswith((":_auth", ":_authtoken", ":_password"))):
+            return True
+        if not npm and key in ("password", "token"):
+            return True
+    return False
+
+
+def vault_secret_name(name, top=False, in_secret_dir=False, path=None):
+    """PATH (optional): the file itself; a .npmrc / .pypirc then counts only when its content holds a credential."""
     if any(fnmatch.fnmatchcase(name, g) for g in VAULT_NOT):
+        return False
+    if path is not None and not in_secret_dir and name in CRED_CONFIG_NAMES and not credential_config_has_auth(path):
         return False
     return in_secret_dir or any(fnmatch.fnmatchcase(name, g) for g in VAULT_FILES + (VAULT_TOP if top else ()))
 
@@ -11573,7 +11612,7 @@ def vault_secrets(d):
             or chrom and any(x in CHROMIUM_DIRS for x in rel_parts)
         for f in fns:
             fp = pathlib.Path(dp) / f
-            if (vault_secret_name(f, not rel_parts, sec) or not rel_parts and vault_own(f, own) or
+            if (vault_secret_name(f, not rel_parts, sec, fp) or not rel_parts and vault_own(f, own) or
                     chrom and any(fnmatch.fnmatchcase(f, g) for g in CHROMIUM_FILES)) \
                     and not fp.is_symlink() and fp.is_file():
                 out.append(fp)
@@ -12158,7 +12197,7 @@ def vault_found(base):
                 if top == "engines" and vault_mirror(base, c.name, regs):
                     continue                          # a mirror copies no secrets; not ours to vault
                 out += [(top, p) for p in vault_secrets(c)]
-            elif c.is_file() and vault_secret_name(c.name):
+            elif c.is_file() and vault_secret_name(c.name, path=c):
                 out.append((top, c))
     fake = {k for k, v in vault_entries(base).items() if v.get("fake") and is_gate_fake(base / k)}   # gate fakes only
     return [(t, p) for t, p in out if p.relative_to(base).as_posix() not in fake]
