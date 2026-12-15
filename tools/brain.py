@@ -12157,6 +12157,9 @@ def revault(base, name=None, dry=False):
             log.append(f"skipped {rel}: it changed during the copy (tried again on the next run)")
             continue
         log.append(f"re-vaulted: {rel}{'/' if isdir else ''} -> {dst} (the tool had replaced its link)")
+        if quarantine and isdir:
+            log.append(f"WARN re-vaulted folder {rel} into a vault readable by agents: move its secrets to your "
+                       "real vault")
         e["revaulted"] = today()
         changed = True
     if changed:
@@ -12437,6 +12440,11 @@ def vault_rows(base):
         except SystemExit as e:
             rows.append(("ERROR", str(e)))
         rows.append(("INFO", f"{ok} secret(s) in the vault (links in the base; list: {VAULT_PAGE})"))
+    if vault_quarantine_on(base):
+        for rel, e in sorted(entries.items()):
+            if e.get("kind") == "dir":
+                rows.append(("WARN", f"vaulted folder {rel} sits in a vault readable by agents: its secrets are not "
+                                     "protected; move them to your real vault"))
     try:                                                  # quarantined files wait for the owner (never cleared here)
         qd = vault_root(base) / VAULT_QUARANTINE
         shown = more = 0

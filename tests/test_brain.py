@@ -6486,6 +6486,31 @@ class VaultTests(ToolHome):
         self.assertTrue(p.is_file())                                               # left in place, no .1 copy
         self.assertEqual(len(list((self.vault / ".quarantine").rglob(".credentials.json*"))), 2)   # file + record
 
+    def test_readable_vault_warns_about_vaulted_folders(self):
+        self.ok_env("engine", "vault", "w", "--base", str(self.base))
+        warn = "vaulted folder engines/w/backups sits in a vault readable by agents: its secrets are not protected; " \
+               "move them to your real vault"
+        self.assertFalse(any("readable by agents" in t for lv, t in B.vault_rows(self.base)))   # setting off: none
+        self.set_readable()
+        self.assertEqual([lv for lv, t in B.vault_rows(self.base) if t == warn], ["WARN"])
+        self.set_readable(False)
+        self.assertFalse(any("readable by agents" in t for lv, t in B.vault_rows(self.base)))
+        d = self.base / "engines/w/backups"                                       # a tool replaces the folder link
+        os.unlink(d)
+        d.mkdir()
+        (d / "x.json").write_text("SECRET-VALUE f\n")
+        log = B.revault(self.base, dry=False)
+        self.assertTrue(any(x.startswith("re-vaulted: engines/w/backups/") for x in log), log)
+        self.assertFalse(any(x.startswith("WARN re-vaulted folder") for x in log), log)      # setting off: no WARN
+        self.set_readable()
+        os.unlink(d)
+        d.mkdir()
+        (d / "x.json").write_text("SECRET-VALUE g\n")
+        log = B.revault(self.base)
+        self.assertTrue(any(x.startswith("re-vaulted: engines/w/backups/") for x in log), log)
+        self.assertIn("WARN re-vaulted folder engines/w/backups into a vault readable by agents: move its secrets "
+                      "to your real vault", log)
+
     def test_watch_vaults_new_secrets_even_before_any_engine_vault(self):
         for f in self.SECRETS + self.KEEP:
             os.utime(self.base / f, (time.time() - 60, time.time() - 60))
