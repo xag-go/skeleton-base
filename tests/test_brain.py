@@ -6410,6 +6410,75 @@ class VaultTests(ToolHome):
         self.assertEqual(tree(self.base), before)
         self.assertFalse((self.vault / ".quarantine").exists())
 
+    def test_hermes_auth_metadata_only_is_kept_and_anything_else_is_a_secret(self):
+        """A Hermes auth.json with credential-pool metadata only is not a secret file; any secret text, unknown key,
+        wrong type, symlink, bad or oversized file keeps it a secret (fails closed)."""
+        d = pathlib.Path(tempfile.mkdtemp(prefix="hauth-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        entry = {"id": "abc123", "label": "GEMINI_API_KEY", "auth_type": "api_key", "priority": 0,
+                 "source": "env:GEMINI_API_KEY", "base_url": "http://127.0.0.1:18110/v1beta",
+                 "secret_fingerprint": "sha256:0123456789abcdef", "last_status": None, "request_count": 0}
+        base_doc = {"version": 1, "providers": {}, "updated_at": "2026-12-15T20:38:27.123456+00:00",
+                    "credential_pool": {"gemini": [entry]}}
+
+        def doc(**changes):
+            out = json.loads(json.dumps(base_doc))
+            ent = out["credential_pool"]["gemini"][0]
+            for k, v in changes.items():
+                if k.startswith("top_"):
+                    out[k[4:]] = v
+                elif k == "drop_pool":
+                    out.pop("credential_pool")
+                else:
+                    ent[k] = v
+            return json.dumps(out)
+
+        def spared(text):
+            f = d / "auth.json"
+            f.write_bytes(text if isinstance(text, bytes) else text.encode())
+            r = B.hermes_auth_metadata_only(f)
+            f.unlink()
+            return r
+        self.assertTrue(spared(json.dumps(base_doc)))                                              # (1)
+        self.assertFalse(spared(doc(api_key="x")))                                                 # (2)
+        self.assertFalse(spared(doc(access_token="x")))                                            # (3)
+        self.assertFalse(spared(doc(secret_fingerprint="sha256:" + "0123456789abcdef0123456789abcdef01234567")))  # (4)
+        self.assertFalse(spared(doc(base_url="http://h.example/v1?key=abc")))                      # (5)
+        self.assertFalse(spared(doc(base_url="http://user:pw@h.example/v1")))                      # (6)
+        self.assertFalse(spared(doc(foo="bar")))                                                   # (7)
+        self.assertFalse(spared(doc(top_providers={"x": {"token": "y"}})))                         # (8)
+        self.assertFalse(spared(doc(label="sk-" + "a" * 40)))                                      # (9)
+        self.assertFalse(spared(b"\xff\xfe{"))                                                   # (10) not UTF-8
+        self.assertFalse(spared("{not json"))                                                      # (10) bad JSON
+        self.assertFalse(spared(json.dumps(base_doc) + " " * (64 * 1024)))                         # (10) over 64 KiB
+        self.assertFalse(spared('{"version": NaN, "credential_pool": {}}'))
+        self.assertFalse(spared(doc(drop_pool=True)))
+        real = d / "real.json"
+        real.write_text(json.dumps(base_doc))
+        os.symlink(real, d / "auth.json")
+        self.assertFalse(B.hermes_auth_metadata_only(d / "auth.json"))                             # (10) symlink
+        self.assertFalse(B.hermes_auth_metadata_only(d / "missing.json"))
+        (d / "auth.json").unlink()
+        codex = json.dumps({"OPENAI_API_KEY": "sk-x", "tokens": {"access_token": "y"}})
+        self.assertFalse(spared(codex))                                                            # (11) codex: secret
+        self.assertTrue(B.vault_secret_name("auth.json"))                                          # (12)
+        self.assertTrue(B.vault_secret_name("auth.json", path=d / "missing.json"))
+
+    def test_hermes_auth_metadata_rule_in_the_doctor(self):
+        """A metadata-only auth.json stays in place with one doctor INFO row; a token-bearing one is vaulted."""
+        meta = {"version": 1, "providers": {}, "updated_at": "2026-12-15T20:38:27+00:00",
+                "credential_pool": {"gemini": [{"id": "abc123", "label": "GEMINI_API_KEY", "auth_type": "api_key",
+                                                "priority": 0, "source": "env:GEMINI_API_KEY",
+                                                "secret_fingerprint": "sha256:0123456789abcdef"}]}}
+        self.old("engines/w/meta/auth.json", json.dumps(meta))
+        self.old("engines/w/tok/auth.json", json.dumps({"version": 1, "providers": {}, "credential_pool": {"g": [
+            {"id": "x", "secret_fingerprint": "sha256:0123456789abcdef", "access_token": "SECRET-VALUE"}]}}))
+        r = self.hb("doctor", "--base", str(self.base))
+        self.assertIn("auth.json kept in place: Hermes credential-pool metadata only, no secret value: "
+                      "engines/w/meta/auth.json", r.stdout)
+        self.assertNotIn("no secret value: engines/w/tok/auth.json", r.stdout)
+        self.assertFalse((self.base / "engines/w/meta/auth.json").is_symlink())
+
     def test_quarantine_leaves_registry_only_npmrc(self):
         self.set_readable()
         reg = self.old("engines/w/plug/.npmrc", "registry=https://r.example/\n")

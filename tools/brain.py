@@ -11593,11 +11593,162 @@ def credential_config_has_auth(path):
     return False
 
 
+HERMES_AUTH_MAX = 64 * 1024                       # a Hermes auth.json is small; bigger = not ours to judge: secret
+HERMES_AUTH_TOP = frozenset({"version", "providers", "active_provider", "updated_at", "credential_pool"})
+HERMES_AUTH_ENTRY = frozenset((
+    "id label auth_type priority source last_status last_status_at last_error_code last_error_reason "
+    "last_error_message last_error_reset_at status_cleared_at base_url inference_base_url portal_base_url "
+    "expires_at expires_at_ms last_refresh agent_key_expires_at request_count model_cooldowns "
+    "model_cooldown_kinds token_type scope client_id obtained_at expires_in agent_key_id agent_key_expires_in "
+    "agent_key_reused agent_key_obtained_at tls secret_source secret_fingerprint auth_method account_tier "
+    "user_id org_id failure_reason cooldown_kind transient_strikes transient_at").split())
+HERMES_AUTH_URL = frozenset(("base_url", "inference_base_url", "portal_base_url"))
+HERMES_AUTH_MAPS = frozenset(("model_cooldowns", "model_cooldown_kinds"))
+HERMES_AUTH_NAME = re.compile(r"[A-Za-z0-9_.:-]+")
+HERMES_AUTH_SOURCE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+HERMES_AUTH_FPRINT = re.compile(r"sha256:[0-9a-f]{16}")      # hermes agent/credential_persistence.py
+HERMES_AUTH_TIME = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:?\d{2})?")
+_HERMES_RAW_KEY = re.compile(r"[A-Za-z0-9_\-]{32,}")        # a raw key pasted as text
+
+
+def _hermes_text_ok(v, limit):
+    """A str of at most LIMIT characters that holds no secret text and no raw key-like run."""
+    return isinstance(v, str) and len(v) <= limit and not looks_secret(v) and not _HERMES_RAW_KEY.search(v)
+
+
+def _hermes_leaf_ok(v):
+    """A plain leaf: null, bool, int, finite float, or a short str with no secret text."""
+    if v is None or isinstance(v, (bool, int)):
+        return True
+    if isinstance(v, float):
+        return math.isfinite(v)
+    return _hermes_text_ok(v, 300)
+
+
+def _hermes_url_ok(v):
+    if not _hermes_text_ok(v, 200) or "?" in v or "#" in v:
+        return False
+    u = urllib.parse.urlsplit(v)
+    return u.scheme in ("http", "https") and bool(u.netloc) and "@" not in u.netloc and not u.query \
+        and not u.fragment and u.username is None and u.password is None
+
+
+def _hermes_map_ok(m):
+    if not isinstance(m, dict) or len(m) > 200:
+        return False
+    for k, v in m.items():
+        if not _hermes_text_ok(k, 128):
+            return False
+        if v is None or (isinstance(v, (int, float)) and not isinstance(v, bool) and
+                         (not isinstance(v, float) or math.isfinite(v))):
+            continue
+        if not _hermes_text_ok(v, 64):
+            return False
+    return True
+
+
+def _hermes_entry_ok(e):
+    if not isinstance(e, dict) or not set(e) <= HERMES_AUTH_ENTRY:
+        return False
+    fp = e.get("secret_fingerprint")
+    if not (isinstance(fp, str) and HERMES_AUTH_FPRINT.fullmatch(fp)):
+        return False
+    for k, v in e.items():
+        if k == "secret_fingerprint":
+            continue
+        if k == "source":
+            ok = isinstance(v, str) and HERMES_AUTH_SOURCE.fullmatch(v)
+        elif k in HERMES_AUTH_URL:
+            ok = _hermes_url_ok(v)
+        elif k in HERMES_AUTH_MAPS:
+            ok = _hermes_map_ok(v)
+        elif k == "tls":
+            ok = v is None or isinstance(v, bool)
+        else:
+            ok = _hermes_leaf_ok(v)
+        if not ok:
+            return False
+    return True
+
+
+def _hermes_auth_ok(data):
+    if not isinstance(data, dict) or not set(data) <= HERMES_AUTH_TOP or "credential_pool" not in data:
+        return False
+    if "version" in data and (type(data["version"]) is not int):
+        return False
+    if "providers" in data and data["providers"] != {}:           # providers hold real login state
+        return False
+    if "active_provider" in data:
+        a = data["active_provider"]
+        if a is not None and not (_hermes_text_ok(a, 64) and HERMES_AUTH_NAME.fullmatch(a)):
+            return False
+    if "updated_at" in data:
+        t = data["updated_at"]
+        if not (_hermes_text_ok(t, 40) and HERMES_AUTH_TIME.fullmatch(t)):
+            return False
+    pool = data["credential_pool"]
+    if not isinstance(pool, dict) or not pool:
+        return False
+    for pid, entries in pool.items():
+        if not (_hermes_text_ok(pid, 64) and HERMES_AUTH_NAME.fullmatch(pid)):
+            return False
+        if not isinstance(entries, list) or not 1 <= len(entries) <= 50:
+            return False
+        if not all(_hermes_entry_ok(e) for e in entries):
+            return False
+    return True
+
+
+def _hermes_no_dupes(pairs):
+    keys = [k for k, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise ValueError("duplicate key")
+    return dict(pairs)
+
+
+def _hermes_no_constants(name):
+    raise ValueError("not JSON: " + name)
+
+
+def hermes_auth_metadata_only(path):
+    """True when the Hermes auth.json at PATH holds credential-pool METADATA only (ids, labels, a fingerprint, no
+    token). ALLOW-LIST: every key and every leaf must match; anything else = False = still a secret. Fails closed:
+    not a regular file (a symlink too), over 64 KiB, not UTF-8, bad JSON, a duplicate key, any exception."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as fh:                           # judge the file we opened, never a swapped path
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > HERMES_AUTH_MAX:
+                return False
+            raw = fh.read(HERMES_AUTH_MAX + 1)
+        if len(raw) > HERMES_AUTH_MAX:
+            return False
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_hermes_no_dupes, parse_constant=_hermes_no_constants)
+        return _hermes_auth_ok(data)
+    except Exception:
+        return False
+
+
+def hermes_auth_spared(base):
+    """Relative paths (engines/...) of the auth.json files the metadata rule keeps in place (for doctor)."""
+    base, out = pathlib.Path(base).resolve(), []
+    for dp, dns, fns in os.walk(base / "engines"):            # followlinks off: no symlinked folders
+        rel_parts = pathlib.Path(dp).relative_to(base / "engines").parts
+        if any(x in VAULT_SECRET_DIRS for x in rel_parts) or "auth.json" not in fns:
+            continue
+        fp = os.path.join(dp, "auth.json")
+        if hermes_auth_metadata_only(fp):
+            out.append(os.path.relpath(fp, base).replace(os.sep, "/"))
+    return sorted(out)
+
+
 def vault_secret_name(name, top=False, in_secret_dir=False, path=None):
     """PATH (optional): the file itself; a .npmrc / .pypirc then counts only when its content holds a credential."""
     if any(fnmatch.fnmatchcase(name, g) for g in VAULT_NOT):
         return False
     if path is not None and not in_secret_dir and name in CRED_CONFIG_NAMES and not credential_config_has_auth(path):
+        return False
+    if path is not None and not in_secret_dir and name == "auth.json" and hermes_auth_metadata_only(path):
         return False
     return in_secret_dir or any(fnmatch.fnmatchcase(name, g) for g in VAULT_FILES + (VAULT_TOP if top else ()))
 
@@ -12541,6 +12692,8 @@ def vault_rows(base):
         if e.get("fake") and rel not in seen and os.path.lexists(q) and not q.is_symlink() and not is_gate_fake(q):
             rows.append(("ERROR", f"REAL value at fake=true path {rel}: a login wrote over the gate fake; "
                                   "move it out and rotate"))
+    for spared in hermes_auth_spared(base):
+        rows.append(("INFO", f"auth.json kept in place: Hermes credential-pool metadata only, no secret value: {spared}"))
     for top, p in found:
         rel = p.relative_to(base).as_posix()
         parts = rel.split("/")
