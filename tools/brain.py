@@ -11608,27 +11608,42 @@ HERMES_AUTH_NAME = re.compile(r"[A-Za-z0-9_.:-]+")
 HERMES_AUTH_SOURCE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 HERMES_AUTH_FPRINT = re.compile(r"sha256:[0-9a-f]{16}")      # hermes agent/credential_persistence.py
 HERMES_AUTH_TIME = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:?\d{2})?")
-_HERMES_RAW_KEY = re.compile(r"[A-Za-z0-9_\-]{32,}")        # a raw key pasted as text
+# a key pasted as text: any run of 20+ key characters (AWS-style keys hold / + =, Google ya29. tokens a dot)
+_HERMES_RAW_KEY = re.compile(r"[A-Za-z0-9_\-/+=.]{20,}")
+# a token mark at the start of a word: JWT, Google access token, OpenAI/Anthropic key, Google API key
+_HERMES_TOKEN_MARK = re.compile(r"(?<![A-Za-z0-9])(eyJ|ya29\.|sk-|AIza)", re.I)
+HERMES_AUTH_INT_MAX = 10 ** 15
+HERMES_AUTH_MODEL = re.compile(r"[a-z0-9][a-z0-9._:/-]{0,79}")   # model_cooldowns keys: model names
 
 
 def _hermes_text_ok(v, limit):
     """A str of at most LIMIT characters that holds no secret text and no raw key-like run."""
-    return isinstance(v, str) and len(v) <= limit and not looks_secret(v) and not _HERMES_RAW_KEY.search(v)
+    return isinstance(v, str) and len(v) <= limit and not looks_secret(v) and not _HERMES_RAW_KEY.search(v) \
+        and not _HERMES_TOKEN_MARK.search(v)
+
+
+def _hermes_num_ok(v):
+    """null, bool, an int within +-10**15, or a finite float."""
+    if v is None or isinstance(v, bool):
+        return True
+    if isinstance(v, int):
+        return -HERMES_AUTH_INT_MAX <= v <= HERMES_AUTH_INT_MAX
+    return isinstance(v, float) and math.isfinite(v)
 
 
 def _hermes_leaf_ok(v):
     """A plain leaf: null, bool, int, finite float, or a short str with no secret text."""
-    if v is None or isinstance(v, (bool, int)):
-        return True
-    if isinstance(v, float):
-        return math.isfinite(v)
+    if not isinstance(v, str):
+        return _hermes_num_ok(v)
     return _hermes_text_ok(v, 300)
 
 
 def _hermes_url_ok(v):
-    if not _hermes_text_ok(v, 200) or "?" in v or "#" in v:
+    if not isinstance(v, str) or len(v) > 200 or any(c in v for c in "?#;%@ \t\r\n"):
         return False
     u = urllib.parse.urlsplit(v)
+    if not _hermes_text_ok(u.path, 200):                       # no key hidden in the path (run limit, marks)
+        return False
     return u.scheme in ("http", "https") and bool(u.netloc) and "@" not in u.netloc and not u.query \
         and not u.fragment and u.username is None and u.password is None
 
@@ -11636,13 +11651,11 @@ def _hermes_url_ok(v):
 def _hermes_map_ok(m):
     if not isinstance(m, dict) or len(m) > 200:
         return False
-    for k, v in m.items():
-        if not _hermes_text_ok(k, 128):
+    for k, v in m.items():                                 # keys are model names: lowercase, no token marks
+        if not (isinstance(k, str) and HERMES_AUTH_MODEL.fullmatch(k) and not looks_secret(k)
+                and not _HERMES_TOKEN_MARK.search(k)):
             return False
-        if v is None or (isinstance(v, (int, float)) and not isinstance(v, bool) and
-                         (not isinstance(v, float) or math.isfinite(v))):
-            continue
-        if not _hermes_text_ok(v, 64):
+        if not (_hermes_num_ok(v) if not isinstance(v, str) else _hermes_text_ok(v, 64)):
             return False
     return True
 
@@ -11657,7 +11670,7 @@ def _hermes_entry_ok(e):
         if k == "secret_fingerprint":
             continue
         if k == "source":
-            ok = isinstance(v, str) and HERMES_AUTH_SOURCE.fullmatch(v)
+            ok = _hermes_text_ok(v, 64) and HERMES_AUTH_SOURCE.fullmatch(v)
         elif k in HERMES_AUTH_URL:
             ok = _hermes_url_ok(v)
         elif k in HERMES_AUTH_MAPS:
@@ -11729,6 +11742,12 @@ def hermes_auth_metadata_only(path):
         return False
 
 
+def hermes_auth_path(path):
+    """The rule is for Hermes only: PATH must sit in a hermes engine folder (engines/hermes/..., a .hermes home)."""
+    parts = pathlib.PurePath(os.fspath(path)).parts
+    return any(x in ("hermes", ".hermes") for x in parts[:-1])
+
+
 def hermes_auth_spared(base):
     """Relative paths (engines/...) of the auth.json files the metadata rule keeps in place (for doctor)."""
     base, out = pathlib.Path(base).resolve(), []
@@ -11737,7 +11756,7 @@ def hermes_auth_spared(base):
         if any(x in VAULT_SECRET_DIRS for x in rel_parts) or "auth.json" not in fns:
             continue
         fp = os.path.join(dp, "auth.json")
-        if hermes_auth_metadata_only(fp):
+        if hermes_auth_path(fp) and hermes_auth_metadata_only(fp):
             out.append(os.path.relpath(fp, base).replace(os.sep, "/"))
     return sorted(out)
 
@@ -11748,7 +11767,8 @@ def vault_secret_name(name, top=False, in_secret_dir=False, path=None):
         return False
     if path is not None and not in_secret_dir and name in CRED_CONFIG_NAMES and not credential_config_has_auth(path):
         return False
-    if path is not None and not in_secret_dir and name == "auth.json" and hermes_auth_metadata_only(path):
+    if path is not None and not in_secret_dir and name == "auth.json" and hermes_auth_path(path) \
+            and hermes_auth_metadata_only(path):
         return False
     return in_secret_dir or any(fnmatch.fnmatchcase(name, g) for g in VAULT_FILES + (VAULT_TOP if top else ()))
 
