@@ -222,6 +222,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import types
 import urllib.parse
@@ -259,7 +260,7 @@ if sys.version_info < (3, 14):
     del _local_pathlib
 
 VERSION = "3"
-RELEASE = "1.9.0"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
+RELEASE = "1.9.1"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
 SRC = pathlib.Path(__file__).resolve().parent.parent          # the skeleton this script came with
 START = f"<!-- base-folder:start v{VERSION} -->"
 END = "<!-- base-folder:end -->"
@@ -328,6 +329,26 @@ def sha(data):
 def read(p):
     p = pathlib.Path(p)
     return p.read_text(encoding="utf-8") if p.is_file() else None
+
+
+def atomic_copy(src, dst):
+    """Copy SRC over DST so a reader (or a crash) never sees a half file: the bytes go to a temp file in DST's
+    folder, then one os.replace puts it in place. The temp file is removed on any error; DST stays as it was."""
+    src, dst = pathlib.Path(src), pathlib.Path(dst)
+    fd, tmp = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=str(dst.parent))
+    try:
+        with os.fdopen(fd, "wb") as fo, open(src, "rb") as fi:
+            shutil.copyfileobj(fi, fo)
+            fo.flush()
+            shutil.copystat(src, tmp)
+            os.fsync(fo.fileno())
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def write(p, text):
@@ -864,7 +885,7 @@ class Installer:
                 cur = pristine(rel, cur.decode("utf-8", "replace")).encode()
             if rel in created and cur is not None \
                     and sha(cur) == created[rel] and cur != src.read_bytes():
-                shutil.copy2(src, dst); created[rel] = sha(dst.read_bytes())   # upgrade a file you never changed
+                atomic_copy(src, dst); created[rel] = sha(dst.read_bytes())   # upgrade a file you never changed
                 self.log.append(f"updated {rel}")
                 continue
             if rel == "tools/brain.py" and cur is not None and cur != src.read_bytes() \
@@ -875,7 +896,7 @@ class Installer:
                 bak = self.p(f".brain/backups/brain.py.{old_rel}.{int(time.time())}")
                 bak.parent.mkdir(parents=True, exist_ok=True)
                 bak.write_bytes(cur)
-                shutil.copy2(src, dst); created[rel] = sha(dst.read_bytes())
+                atomic_copy(src, dst); created[rel] = sha(dst.read_bytes())
                 self.log.append(f"updated {rel} (an older release {old_rel} was there; old copy: {os.path.relpath(bak, self.p(''))})")
                 continue
             if dst.exists():
@@ -885,7 +906,7 @@ class Installer:
             if rel in prev.get("created", {}) and rel not in REQUIRED:
                 continue   # you deleted it after an earlier install: respect that
             dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
+            atomic_copy(src, dst)
             created[rel] = sha(dst.read_bytes())
             self.log.append(f"created {rel}")
 
@@ -11903,8 +11924,10 @@ def _file_sig(p):
 
 def _revault_copy(src, tmp, mode=0o600):
     """Copy the bytes of SRC (never through a link) into the NEW file TMP (mode MODE) and fsync it."""
-    fi = os.open(str(src), os.O_RDONLY | os.O_NOFOLLOW)
+    fi = os.open(str(src), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
+        if not stat.S_ISREG(os.fstat(fi).st_mode):
+            raise OSError(f"{src} is not a plain file")
         fo = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
         try:
             while True:
@@ -12137,10 +12160,10 @@ def revault(base, name=None, dry=False):
         if in_dir(dst, base) or not dst.is_absolute():
             log.append(f"skipped {rel}: its vault path {dst} is not outside the base")
             continue
-        if quarantine and not isdir:                      # the vault is readable by agents: quarantine, never write in
-            if time.time() - st.st_mtime < VAULT_NEW_AGE:
-                continue                                  # still being written: the next pass
+        if quarantine:                                    # the vault is readable by agents: quarantine, never write in
             try:
+                if time.time() - (_tree_newest(p) if isdir else st.st_mtime) < VAULT_NEW_AGE:
+                    continue                              # still being written: the next pass
                 log.append(vault_quarantine_one(base, p, vault_root(base), dry))
             except (SystemExit, OSError) as x:
                 log.append(f"skipped {rel}: {x} (tried again on the next run)")
@@ -12157,9 +12180,6 @@ def revault(base, name=None, dry=False):
             log.append(f"skipped {rel}: it changed during the copy (tried again on the next run)")
             continue
         log.append(f"re-vaulted: {rel}{'/' if isdir else ''} -> {dst} (the tool had replaced its link)")
-        if quarantine and isdir:
-            log.append(f"WARN re-vaulted folder {rel} into a vault readable by agents: move its secrets to your "
-                       "real vault")
         e["revaulted"] = today()
         changed = True
     if changed:
@@ -12260,8 +12280,58 @@ def vault_quarantine_on(base):
     return reg_load(base, ENGINES_REG).get("vault_readable_by_agents") is True
 
 
+def _tree_files(d):
+    """[(relative path, absolute path)] of every file below the real folder D, sorted. Raises OSError when D holds a
+    link (to a file or a folder) or anything that is not a plain file or folder: it is never followed or moved."""
+    out = []
+    for dp, dns, fns in os.walk(d, followlinks=False):
+        for n in dns + fns:
+            m = os.lstat(os.path.join(dp, n)).st_mode
+            if not (stat.S_ISREG(m) or stat.S_ISDIR(m)):
+                raise OSError(f"{os.path.join(dp, n)} is a link or not a plain file")
+        out += [(os.path.relpath(os.path.join(dp, n), d), os.path.join(dp, n)) for n in fns]
+    return sorted(out)
+
+
+def _tree_newest(d):
+    """The newest mtime of the folder D and everything below it (links are looked at, never followed)."""
+    new = os.lstat(d).st_mtime
+    for dp, dns, fns in os.walk(d, followlinks=False):
+        for n in dns + fns:
+            try:
+                new = max(new, os.lstat(os.path.join(dp, n)).st_mtime)
+            except OSError:
+                pass
+    return new
+
+
+def _safe_sha(p):
+    """sha256 of the plain file P; never follows a link, never blocks on a pipe (OSError for anything else)."""
+    fd = os.open(str(p), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{p} is not a plain file")
+        h = hashlib.sha256()
+        while True:
+            b = os.read(fd, 1 << 20)
+            if not b:
+                return h.hexdigest()
+            h.update(b)
+    finally:
+        os.close(fd)
+
+
+def _tree_sha(d):
+    """One hash for the names and bytes of every file below the folder D (raises OSError like _tree_files)."""
+    h = hashlib.sha256()
+    for r, fp in _tree_files(d):
+        h.update(r.encode() + b"\0" + _safe_sha(fp).encode() + b"\0")
+    return h.hexdigest()
+
+
 def vault_quarantine_dup(root, rel, p):
-    """An uncleared quarantined copy of REL with the same bytes as P is already there: its path, else None."""
+    """An uncleared quarantined copy of REL with the same bytes as P (a file, or a folder with the same files) is
+    already there: its path, else None."""
     qd = root / VAULT_QUARANTINE
     if not qd.is_dir() or qd.is_symlink():
         return None
@@ -12272,25 +12342,97 @@ def vault_quarantine_dup(root, rel, p):
                 continue
             q = pathlib.Path(dp) / f[:-len(".quarantine.json")]
             try:
-                if json.loads(read(pathlib.Path(dp) / f) or "{}").get("from") != rel or not q.is_file() \
-                        or q.is_symlink() or os.path.lexists(str(q) + ".cleared"):
+                if json.loads(read(pathlib.Path(dp) / f) or "{}").get("from") != rel or q.is_symlink() \
+                        or not (q.is_dir() if p.is_dir() else q.is_file()) or os.path.lexists(str(q) + ".cleared"):
                     continue
-                sha = sha or _file_sha(p)
-                if _file_sha(q) == sha:
+                sha = sha or (_tree_sha(p) if p.is_dir() else _file_sha(p))
+                if (_tree_sha(q) if p.is_dir() else _file_sha(q)) == sha:
                     return q
             except (OSError, ValueError):
                 continue
     return None
 
 
+def _fsync_tree(d):
+    """fsync every file and folder below D (and D itself), bottom-up; links are skipped."""
+    for dp, dns, fns in os.walk(d, topdown=False):
+        for n in fns:
+            fp = os.path.join(dp, n)
+            if stat.S_ISREG(os.lstat(fp).st_mode):
+                fd = os.open(fp, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+        _fsync_dir(dp)
+
+
+def _quarantine_dir(p, dst):
+    """Move the folder P to the new name DST (claimed with mkdir, never over anything). First P is taken out of the
+    tool's way with ONE atomic rename (so nothing can be written into a folder that is about to be deleted): straight
+    into DST on the same filesystem; across filesystems to a staging name next to P, then copied, checked and
+    fsynced, then removed. A failure puts P back. Nothing is followed as a link."""
+    os.mkdir(dst, 0o700)                                   # FileExistsError: the name is taken, caller tries the next
+    stage = None
+    try:
+        try:
+            os.rename(p, dst)                              # replaces the empty folder we just made
+        except OSError as e:
+            if e.errno != errno.EXDEV:
+                raise
+            stage = p.with_name(f".{p.name}.quarantining-{os.getpid()}")
+            os.rename(p, stage)
+            tmp = dst.with_name(f".{dst.name}.quarantine-tmp")
+            try:
+                before = _tree_sha(stage)                  # OSError: a link or special file appeared: put it back
+                shutil.copytree(stage, tmp, symlinks=True, copy_function=lambda a, b: _revault_copy(a, b, 0o600))
+                for dp, dns, fns in os.walk(tmp):
+                    os.chmod(dp, 0o700)
+                if _tree_sha(tmp) != before:
+                    raise OSError(f"{p} changed during the copy")
+                _fsync_tree(tmp)
+                os.rename(tmp, dst)
+                _fsync_dir(dst.parent)
+            except BaseException:
+                shutil.rmtree(tmp, ignore_errors=True)
+                raise
+    except BaseException:
+        if stage and os.path.lexists(stage) and not os.path.lexists(p):
+            os.rename(stage, p)                            # back where it was: the next run tries again
+        try:
+            os.rmdir(dst)
+        except OSError:
+            pass
+        raise
+    for dp, dns, fns in os.walk(dst):                      # the owner only, like a quarantined file
+        os.chmod(dp, 0o700)
+        for n in fns:
+            fp = os.path.join(dp, n)
+            if stat.S_ISREG(os.lstat(fp).st_mode):
+                os.chmod(fp, 0o600)
+    if stage:
+        try:
+            shutil.rmtree(stage)
+        except OSError as e:
+            raise OSError(f"{p} was copied to the quarantine but its old copy {stage} could not be fully removed "
+                          f"({e.strerror or e}); remove it by hand") from e
+
+
 def vault_quarantine_one(base, p, root, dry=False):
-    """Move the real file P (in the base) to ROOT/.quarantine/<UTC date>/<path below the base>, never over a file
+    """Move the real file P (or real folder: copied whole, then removed; it must hold no link and no special file)
+    (in the base) to ROOT/.quarantine/<UTC date>/<path below the base>, never over a file
     there (the name is claimed atomically: name, name.1, name.2, ...), mode 0600, with a record file beside it
     (paths and time only). Refuses (OSError) when a folder on the way is a link or leaves the vault. No link is
     left, no registry entry is written. Returns the log line (paths only, never contents)."""
     base = pathlib.Path(base).resolve()
     rel = p.relative_to(base).as_posix()
     now = dt.datetime.now(dt.timezone.utc)
+    m = os.lstat(p).st_mode                                # never a link: it would be followed below
+    if not (stat.S_ISREG(m) or stat.S_ISDIR(m)):
+        raise OSError(f"{p} is not a plain file or folder now")
+    isdir = stat.S_ISDIR(m)
+    if isdir:
+        _tree_sha(p)                              # OSError: a link or a special file inside: skip, retry
     same = vault_quarantine_dup(root, rel, p)
     if same:
         return f"already quarantined: {rel} (same content as {same}; left in place)"
@@ -12312,27 +12454,30 @@ def vault_quarantine_one(base, p, root, dry=False):
     while True:
         dst = parent / (p.name if n == 0 else f"{p.name}.{n}")
         rec = pathlib.Path(str(dst) + ".quarantine.json")
-        if os.path.lexists(dst) or os.path.lexists(rec):
+        if os.path.lexists(dst) or os.path.lexists(rec) or os.path.lexists(str(dst) + ".cleared"):
             n += 1
             continue
         if dry:
             return f"would quarantine: {rel} -> {dst}"
         try:
-            try:
-                os.link(p, dst)                                # claims the name: fails when it exists
-                os.chmod(dst, 0o600)
-            except FileExistsError:
-                raise
-            except OSError:                                    # other filesystem / no hard links: copy
-                _revault_copy(p, dst, 0o600)                   # O_EXCL: never over a file
-            os.unlink(p)
+            if isdir:
+                _quarantine_dir(p, dst)
+            else:
+                try:
+                    os.link(p, dst, follow_symlinks=False)     # claims the name: fails when it exists
+                    os.chmod(dst, 0o600)
+                except FileExistsError:
+                    raise
+                except OSError:                                # other filesystem / no hard links: copy
+                    _revault_copy(p, dst, 0o600)               # O_EXCL: never over a file
+                os.unlink(p)
         except FileExistsError:
             n += 1
             continue
         break
     _fsync_dir(parent)
-    out = (f"ALERT quarantined: {rel} -> {dst} (the vault is readable by agents: move it to your real vault and "
-           "rotate it; check git history, e.g. gitleaks)")
+    out = (f"ALERT quarantined: {rel}{'/' if isdir else ''} -> {dst} (the vault is readable by agents: move it to your "
+           "real vault and rotate it; check git history, e.g. gitleaks)")
     try:
         fd = os.open(str(rec), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w") as f:
@@ -12454,7 +12599,16 @@ def vault_rows(base):
                 if f.endswith((".quarantine.json", ".cleared")):
                     continue
                 fp = os.path.join(dp, f)
-                if os.path.lexists(fp + ".cleared") or not os.path.isfile(fp):
+                if not os.path.isfile(fp):
+                    continue
+                unit = fp                                 # the file, or the quarantined folder it sits in
+                for up in pathlib.Path(fp).parents:
+                    if up == qd or qd not in up.parents:
+                        break
+                    if os.path.lexists(str(up) + ".quarantine.json"):
+                        unit = str(up)
+                        break
+                if os.path.lexists(unit + ".cleared"):
                     continue
                 if shown >= 1000:
                     more += 1
@@ -12462,12 +12616,12 @@ def vault_rows(base):
                 shown += 1
                 src = os.path.relpath(fp, qd).split(os.sep, 1)[-1]
                 try:
-                    src = json.loads(read(pathlib.Path(fp + ".quarantine.json")) or "{}").get("from") or src
+                    src = json.loads(read(pathlib.Path(unit + ".quarantine.json")) or "{}").get("from") or src
                 except ValueError:
                     pass
                 rows.append(("ERROR", f"secret file quarantined: {fp} (from {src}): the vault is readable by agents, "
                                       "so move it to your real vault and rotate it; check git history (gitleaks); "
-                                      f"then create {fp}.cleared or remove the entry"))
+                                      f"then create {unit}.cleared or remove the entry"))
         if more:
             rows.append(("ERROR", f"... and {more} more quarantined secret file(s) in {qd}"))
     except (SystemExit, OSError):
