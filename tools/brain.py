@@ -260,7 +260,7 @@ if sys.version_info < (3, 14):
     del _local_pathlib
 
 VERSION = "3"
-RELEASE = "1.9.2"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
+RELEASE = "1.9.3"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
 SRC = pathlib.Path(__file__).resolve().parent.parent          # the skeleton this script came with
 START = f"<!-- base-folder:start v{VERSION} -->"
 END = "<!-- base-folder:end -->"
@@ -13014,7 +13014,8 @@ HOOK_MARK = "skeleton-base pre-commit guard"
 HOOK_TEXT = f"""#!/bin/sh
 # {HOOK_MARK} (written by brain.py init; put a hook of your own in .git/hooks/pre-commit.local: it runs first)
 top=$(git rev-parse --show-toplevel) || exit 1
-if [ -x "$top/.git/hooks/pre-commit.local" ]; then "$top/.git/hooks/pre-commit.local" || exit 1; fi
+hooks=$(cd "$(git rev-parse --git-common-dir)" && pwd)/hooks || exit 1
+if [ -x "$hooks/pre-commit.local" ]; then "$hooks/pre-commit.local" || exit 1; fi
 exec python3 "$top/tools/brain.py" guard --root "$top"
 """
 GUARD_MAX = 5 * 1024 * 1024

@@ -5844,6 +5844,22 @@ open(a[a.index("--report-path") + 1], "w").write(json.dumps(out))
         r = self.init(mine)
         self.assertIn("pre-commit is your own: kept", r.stdout)
 
+    def test_guard_hook_runs_local_hook_from_a_worktree(self):
+        # 1.9.3: in a linked worktree .git is a file; the hook must still find .git/hooks/pre-commit.local
+        self.git(self.base, "init", "-q")
+        self.init(self.base)
+        self.git(self.base, "add", "-A"); self.git(self.base, "commit", "-qm", "base")
+        local = self.base / ".git/hooks/pre-commit.local"
+        local.write_text("#!/bin/sh\necho local-guard-ran >&2\nexit 1\n"); local.chmod(0o755)
+        wt = self.tmp / "base-wt"
+        self.git(self.base, "worktree", "add", "-q", "-b", "wt", str(wt))
+        self.write(wt, "wiki/new.md", "fine\n")
+        self.git(wt, "add", "wiki/new.md")
+        r = subprocess.run(["git", "-C", str(wt), "-c", "user.name=T", "-c", "user.email=t@example.invalid",
+                            "commit", "-qm", "wt"], capture_output=True, text=True, env=test_env(HOME=str(self.home)))
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("local-guard-ran", r.stderr)
+
     def test_projects_move_backs_up_a_partial_clone_without_a_download(self):
         repo = self.home / "pc"
         repo.mkdir()
