@@ -2,9 +2,6 @@
 
 Changes to the skeleton structure and tools (not to anyone's content).
 
-## v1.9.3 - 2026-12-22
-- The pre-commit guard now runs your own `.git/hooks/pre-commit.local` also when you commit from a linked worktree (`git worktree add`). Before, the hook looked for `<worktree>/.git/hooks/pre-commit.local`; in a worktree `.git` is a file, so the local hook (for example a secrets guard) was silently skipped for every worktree commit. It now finds the hooks folder with `git rev-parse --git-common-dir`. Run `brain.py init` again to rewrite the hook.
-
 ## v1.9.2 - 2026-12-15
 - A Hermes auth.json that holds only credential-pool metadata (no token) is no longer treated as a secret file; doctor lists it as kept in place.
 
