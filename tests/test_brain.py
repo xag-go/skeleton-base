@@ -12840,6 +12840,22 @@ class PlansRegisterTests(HomeBase):
         B.daily_pages(self.base)
         self.assertEqual(reg.stat().st_mtime, 1000)
 
+    def test_a_plan_written_through_the_agent_door_says_so(self):
+        """A plan an outside agent wrote through the agent door (lander mark `written_by: <agent> (door)`) shows
+        `door: <agent>` at the end of its row; any other written_by value shows nothing."""
+        plans = self.base / "plans"
+        plans.mkdir(parents=True, exist_ok=True)
+        door = plan_text("doing").replace("done_when: x\n", "done_when: x\nwritten_by: duet (door)\n")
+        (plans / "door.md").write_text(door)
+        (plans / "other.md").write_text(plan_text("doing").replace("done_when: x\n",
+                                                                   "done_when: x\nwritten_by: Duet (door) x\n"))
+        (plans / "mine.md").write_text(plan_text("doing"))
+        B.daily_pages(self.base)
+        rows = {l.split(" | ")[0]: l for l in self.register().splitlines() if l.startswith("- plans/")}
+        self.assertTrue(rows["- plans/door.md"].endswith(" | door: duet"), rows)
+        self.assertNotIn("door:", rows["- plans/other.md"])
+        self.assertNotIn("door:", rows["- plans/mine.md"])
+
     # ---- 1.8.26: Codex review of dafe973 (red first)
     def test_a_non_utf8_plan_does_not_abort_the_daily_run(self):
         """Codex #1: a plan that is not UTF-8 must not raise out of daily_pages (it runs in every watch cycle)."""
