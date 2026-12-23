@@ -260,7 +260,7 @@ if sys.version_info < (3, 14):
     del _local_pathlib
 
 VERSION = "3"
-RELEASE = "1.9.3"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
+RELEASE = "1.9.4"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
 SRC = pathlib.Path(__file__).resolve().parent.parent          # the skeleton this script came with
 START = f"<!-- base-folder:start v{VERSION} -->"
 END = "<!-- base-folder:end -->"
@@ -16332,7 +16332,17 @@ def plan_info(base, path, kind):
             st = ""
     return {"path": rel(path, base), "kind": kind, "status": st or "unknown", "owner": fm.get("owner", "") or "-",
             "project": proj or "-", "updated": fm.get("updated", "") or plan_mtime(path), "left": now["left"],
-            "needs": now["needs"], "inferred": inferred}
+            "needs": now["needs"], "inferred": inferred, "door": door_writer(fm)}
+
+
+# a page an outside agent wrote through the agent door carries its lander's mark `written_by: <agent> (door)`
+DOOR_WRITER = re.compile(r"([a-z][a-z0-9-]{0,31}) \(door\)")
+
+
+def door_writer(fm):
+    """The door agent named in the frontmatter's `written_by: <agent> (door)` mark, or ''."""
+    m = DOOR_WRITER.fullmatch(str((fm or {}).get("written_by", "")).strip())
+    return m.group(1) if m else ""
 
 
 def plans_all(base):
@@ -16356,7 +16366,8 @@ def plans_text(base):
     order = {s: i for i, s in enumerate(("doing", "waiting", "todo", "unknown"))}
     for p in sorted(openp, key=lambda x: (order.get(x["status"], 9), x["path"])):
         out.append(page_safe(f"- {p['path']} | {p['status']}{' (from the file date)' if p.get('inferred') else ''} | owner: {p['owner']} | project: {p['project']} | "
-                             f"updated: {p['updated']} | left: {len(p['left'])} | needs: {p['needs'] or '-'}"))
+                             f"updated: {p['updated']} | left: {len(p['left'])} | needs: {p['needs'] or '-'}"
+                             + (f" | door: {p['door']}" if p.get("door") else "")))
     if not openp:
         out.append("- no open plans")
     nd = sum(1 for p in donep if p["status"] != "dropped")
